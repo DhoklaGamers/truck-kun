@@ -356,6 +356,41 @@ fn section_across(key: SectionKey, face: usize) -> Option<SectionKey> {
 }
 
 
+/// Dense bitset of visible 16x16x16 sections inside a finite box around the
+/// camera. Dense storage avoids tens of thousands of SipHash allocations per
+/// flood fill while streaming (the set is rebuilt whenever connectivity
+/// changes).
+pub struct SectionVisibility {
+    min_cx: i32,
+    min_cz: i32,
+    nx: usize,
+    nz: usize,
+    bits: Vec<u64>,
+}
+
+impl SectionVisibility {
+    #[inline]
+    pub fn contains(&self, section: SectionKey) -> bool {
+        let (cx, cz, sy) = section;
+        if sy as usize >= crate::chunk::SECTION_COUNT {
+            return false;
+        }
+        let ix = cx - self.min_cx;
+        let iz = cz - self.min_cz;
+        if ix < 0 || iz < 0 || ix as usize >= self.nx || iz as usize >= self.nz {
+            return false;
+        }
+        let idx = (sy as usize * self.nz + iz as usize) * self.nx + ix as usize;
+        self.bits[idx >> 6] & (1u64 << (idx & 63)) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, ix: usize, iz: usize, sy: usize) {
+        let idx = (sy * self.nz + iz) * self.nx + ix;
+        self.bits[idx >> 6] |= 1u64 << (idx & 63);
+    }
+}
+
 /// Sodium-style section visibility graph shared by cave and enclosed-air
 /// culling. Connections are 6x6 face-to-face air bitsets per section. The
 /// flood starts at the camera section and marks both air-accessible sections
@@ -365,37 +400,76 @@ fn section_across(key: SectionKey, face: usize) -> Option<SectionKey> {
 pub fn build_reachable_sections<F>(
     camera_section: SectionKey,
     camera_in_opaque: bool,
+    bounds: (i32, i32, i32, i32),
     mut connectivity: F,
-) -> Option<HashSet<SectionKey>>
+) -> Option<SectionVisibility>
 where
     F: FnMut(i32, i32, u8) -> Option<u64>,
 {
-    if camera_in_opaque || camera_section.2 >= crate::chunk::SECTION_COUNT as u8 {
+    // The flood fill must stay inside a finite box around the camera: unloaded
+    // chunks report every face as open (conservative while streaming), so an
+    // unbounded walk would expand forever through the empty world.
+    let (min_cx, max_cx, min_cz, max_cz) = bounds;
+    let nx = (max_cx - min_cx + 1).max(0) as usize;
+    let nz = (max_cz - min_cz + 1).max(0) as usize;
+    let sy_count = crate::chunk::SECTION_COUNT;
+    let in_bounds = |section: SectionKey| {
+        section.0 >= min_cx
+            && section.0 <= max_cx
+            && section.1 >= min_cz
+            && section.1 <= max_cz
+            && (section.2 as usize) < sy_count
+    };
+    let local = |section: SectionKey| -> Option<(usize, usize, usize)> {
+        if !in_bounds(section) { return None; }
+        Some((
+            (section.0 - min_cx) as usize,
+            (section.1 - min_cz) as usize,
+            section.2 as usize,
+        ))
+    };
+    if camera_in_opaque || nx == 0 || nz == 0 || !in_bounds(camera_section) {
         return None;
     }
     connectivity(camera_section.0, camera_section.1, camera_section.2)?;
-    let mut visible: HashSet<SectionKey> = HashSet::with_capacity(256);
-    let mut seen: HashSet<(SectionKey, u8)> = HashSet::with_capacity(512);
+
+    let section_count = nx * nz * sy_count;
+    let mut visible = SectionVisibility {
+        min_cx,
+        min_cz,
+        nx,
+        nz,
+        bits: vec![0u64; (section_count + 63) / 64],
+    };
+    // One visited bit per (section, entry-face) flood state.
+    let mut seen = vec![0u64; (section_count * 6 + 63) / 64];
     let mut queue: VecDeque<(SectionKey, u8)> = VecDeque::new();
     for face in 0..6u8 {
-        seen.insert((camera_section, face));
+        let Some((ix, iz, sy)) = local(camera_section) else { continue; };
+        let node = ((sy * nz + iz) * nx + ix) * 6 + face as usize;
+        seen[node >> 6] |= 1u64 << (node & 63);
         queue.push_back((camera_section, face));
     }
     while let Some((section, entry)) = queue.pop_front() {
-        visible.insert(section);
+        let Some((ix, iz, sy)) = local(section) else { continue; };
+        visible.set(ix, iz, sy);
         let Some(conn) = connectivity(section.0, section.1, section.2) else { continue; };
         let row = (conn >> (entry as u32 * 6)) & 63;
         for exit in 0..6u8 {
             if row & (1 << exit) == 0 { continue; }
             let Some(neighbor) = section_across(section, exit as usize) else { continue; };
-            if neighbor.2 >= crate::chunk::SECTION_COUNT as u8 { continue; }
+            let Some((nix, niz, nsy)) = local(neighbor) else { continue; };
             // Geometry across the air boundary (cave walls) is visible even when
             // the neighbour section contains no air of its own.
-            visible.insert(neighbor);
+            visible.set(nix, niz, nsy);
             let neighbor_entry = exit ^ 1;
             let Some(nconn) = connectivity(neighbor.0, neighbor.1, neighbor.2) else { continue; };
             if ((nconn >> (neighbor_entry as u32 * 6)) & 63) == 0 { continue; }
-            if seen.insert((neighbor, neighbor_entry)) {
+            let node = ((nsy * nz + niz) * nx + nix) * 6 + neighbor_entry as usize;
+            let word = node >> 6;
+            let bit = 1u64 << (node & 63);
+            if seen[word] & bit == 0 {
+                seen[word] |= bit;
                 queue.push_back((neighbor, neighbor_entry));
             }
         }

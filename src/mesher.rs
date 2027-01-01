@@ -144,32 +144,39 @@ impl RawSection {
     }
 }
 
-fn section_bounds_solid(chunk: &Chunk, sy: usize) -> (bool, bool) {
+/// Returns `(any_opaque, any_air_like, any_non_air)` for one section.
+/// `any_non_air` keeps cutout-only sections (e.g. a leaf canopy above the
+/// highest log block) from being skipped by the full-detail mesher.
+fn section_bounds_solid(chunk: &Chunk, sy: usize) -> (bool, bool, bool) {
     let y0 = sy * SECTION_SIZE;
     let mut any_air_like = false;
     let mut any_opaque = false;
+    let mut any_non_air = false;
     for z in 0..CHUNK_SIZE {
         for x in 0..CHUNK_SIZE {
             for ly in 0..SECTION_SIZE {
                 let b = chunk.blocks[index(x, y0 + ly, z)];
+                if b != BlockType::Air {
+                    any_non_air = true;
+                }
                 if is_opaque(b) {
                     any_opaque = true;
                 } else {
                     any_air_like = true;
                 }
-                if any_air_like && any_opaque {
-                    return (true, true);
+                if any_air_like && any_opaque && any_non_air {
+                    return (true, true, true);
                 }
             }
         }
     }
-    (any_opaque, any_air_like)
+    (any_opaque, any_air_like, any_non_air)
 }
 
 /// 6x6 air face-connectivity mask for a 16x16x16 section. Leaves/fluids are
 /// treated as air-like so cutout foliage never hides a valid cave sight line.
 fn section_connectivity(chunk: &Chunk, sy: usize) -> u64 {
-    let (any_opaque, any_air_like) = section_bounds_solid(chunk, sy);
+    let (any_opaque, any_air_like, _) = section_bounds_solid(chunk, sy);
     if !any_air_like {
         return 0;
     }
@@ -283,8 +290,8 @@ pub fn generate_full_mesh(chunk: &Chunk, neighbors: &Neighbors) -> ChunkMesh {
 
     for sy in 0..SECTION_COUNT {
         let section_y = sy * SECTION_SIZE;
-        let (any_opaque, _) = section_bounds_solid(chunk, sy);
-        if !any_opaque {
+        let (_, _, any_non_air) = section_bounds_solid(chunk, sy);
+        if !any_non_air {
             continue;
         }
         let raw = &mut raws[sy];
@@ -528,7 +535,9 @@ pub fn generate_lod_mesh(chunk: &Chunk, stride: usize, neighbors: &Neighbors) ->
                 let z0 = (start * stride) as i32;
                 let z1 = ((cz + 1) * stride).min(CHUNK_SIZE) as i32;
                 let plane = if dir == 0 { cx * stride } else { ((cx + 1) * stride).min(CHUNK_SIZE) } as i32;
-                emit_wall(&mut raws, dir, plane, z0, z1, desc.0, desc.1, desc.2);
+                // `wall_desc` uses dir 0/1 for the -X/+X side query while the
+                // emit pattern expects the outward face direction, so swap them.
+                emit_wall(&mut raws, dir ^ 1, plane, z0, z1, desc.0, desc.1, desc.2);
                 cz += 1;
             }
         }
@@ -544,7 +553,8 @@ pub fn generate_lod_mesh(chunk: &Chunk, stride: usize, neighbors: &Neighbors) ->
                 let x0 = (start * stride) as i32;
                 let x1 = ((cx + 1) * stride).min(CHUNK_SIZE) as i32;
                 let plane = if dir == 4 { cz * stride } else { ((cz + 1) * stride).min(CHUNK_SIZE) } as i32;
-                emit_wall(&mut raws, dir, plane, x0, x1, desc.0, desc.1, desc.2);
+                // Same side/outward-direction swap as the ±X walls.
+                emit_wall(&mut raws, dir ^ 1, plane, x0, x1, desc.0, desc.1, desc.2);
                 cx += 1;
             }
         }

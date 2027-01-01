@@ -306,8 +306,10 @@ pub mod world_fs {
                 vec3 albedo_linear = pow(max(tex_color.rgb, vec3(0.0)), vec3(2.2));
                 vec3 lit_linear = albedo_linear * v_light;
 
-                float dist = distance(pc.cam.xyz, v_world_pos);
-                float fog_factor = clamp((dist - pc.sun.w) / max(pc.cam.w - pc.sun.w, 1.0), 0.0, 1.0);
+                // Spherical (radial distance) smooth fog over the last 25% of
+                // the render distance, fully opaque at fog_end.
+                float dist = length(v_world_pos - pc.cam.xyz);
+                float fog_factor = smoothstep(pc.sun.w, max(pc.cam.w, pc.sun.w + 1.0), dist);
                 float sun_height = clamp(pc.sun.y, -1.0, 1.0);
                 float daylight = smoothstep(-0.20, 0.22, sun_height);
                 float twilight_band = 1.0 - smoothstep(0.02, 0.24, abs(sun_height));
@@ -363,8 +365,10 @@ pub mod world_cutout_fs {
                 vec3 albedo_linear = pow(max(tex_color.rgb, vec3(0.0)), vec3(2.2));
                 vec3 lit_linear = albedo_linear * v_light;
 
-                float dist = distance(pc.cam.xyz, v_world_pos);
-                float fog_factor = clamp((dist - pc.sun.w) / max(pc.cam.w - pc.sun.w, 1.0), 0.0, 1.0);
+                // Spherical (radial distance) smooth fog over the last 25% of
+                // the render distance, fully opaque at fog_end.
+                float dist = length(v_world_pos - pc.cam.xyz);
+                float fog_factor = smoothstep(pc.sun.w, max(pc.cam.w, pc.sun.w + 1.0), dist);
                 float sun_height = clamp(pc.sun.y, -1.0, 1.0);
                 float daylight = smoothstep(-0.20, 0.22, sun_height);
                 float twilight_band = 1.0 - smoothstep(0.02, 0.24, abs(sun_height));
@@ -574,28 +578,30 @@ pub fn create_framebuffers(
 ) -> Vec<Arc<Framebuffer>> {
     let extent = images[0].extent();
 
-    let depth_image = Image::new(
-        memory_allocator,
-        ImageCreateInfo {
-            image_type: ImageType::Dim2d,
-            format: Format::D16_UNORM,
-            extent,
-            usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::TRANSIENT_ATTACHMENT,
-            ..Default::default()
-        },
-        AllocationCreateInfo::default(),
-    )
-    .unwrap();
-    let depth_view = ImageView::new_default(depth_image).unwrap();
-
     images
         .iter()
         .map(|image| {
+            // Each swapchain image needs its own depth attachment: two frames
+            // may be in flight at once, and sharing one depth image across
+            // framebuffers makes Vulkan reject the second concurrent render pass.
+            let depth_image = Image::new(
+                memory_allocator.clone(),
+                ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: Format::D16_UNORM,
+                    extent,
+                    usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::TRANSIENT_ATTACHMENT,
+                    ..Default::default()
+                },
+                AllocationCreateInfo::default(),
+            )
+            .unwrap();
+            let depth_view = ImageView::new_default(depth_image).unwrap();
             let view = ImageView::new_default(image.clone()).unwrap();
             Framebuffer::new(
                 render_pass.clone(),
                 FramebufferCreateInfo {
-                    attachments: vec![view, depth_view.clone()],
+                    attachments: vec![view, depth_view],
                     ..Default::default()
                 },
             )

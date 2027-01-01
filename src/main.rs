@@ -245,6 +245,10 @@ struct ChunkJobResult {
     /// Revisions of those neighbours at snapshot time so meshes built against a
     /// stale border can be rejected without cloning chunk data on the main thread.
     neighbor_revisions: [u32; 9],
+    /// True for the first mesh of a newly loaded chunk. Only a fresh chunk can
+    /// change a neighbour's border geometry; remesh results must never dirty
+    /// their neighbours again or the upload queue feeds itself forever.
+    from_load: bool,
 }
 
 #[inline]
@@ -295,6 +299,7 @@ fn spawn_load_job(
             revision,
             neighbor_mask,
             neighbor_revisions: neighbor_revs,
+            from_load: true,
         });
     });
 }
@@ -328,6 +333,7 @@ fn spawn_remesh_job(
             revision: chunk.revision,
             neighbor_mask,
             neighbor_revisions: neighbor_revs,
+            from_load: false,
         });
     });
 }
@@ -871,8 +877,8 @@ fn main() {
     let mut pending_uploads: Vec<ChunkJobResult> = Vec::new();
     // Section connectivity graph result, cached until camera section or mesh
     // topology revision changes.
-    let mut cave_cache_key: Option<((i32, i32, u8), u64)> = None;
-    let mut cave_cache_visible: Option<HashSet<culling::SectionKey>> = None;
+    let mut cave_cache_key: Option<((i32, i32, u8), i32, u64)> = None;
+    let mut cave_cache_visible: Option<culling::SectionVisibility> = None;
     let mut cull_revision: u64 = 0;
     // Ray visibility is cached across frames while the camera/world barely
     // changes. This removes its per-frame CPU cost during normal movement and
@@ -1040,14 +1046,10 @@ fn main() {
                 if !simulation_frozen {
                     if frame_times.len() >= 120 { frame_times.pop_front(); }
                     frame_times.push_back(raw_dt);
-                    if frame_times.len() % 30 == 0 {
-                        eprintln!("FRAME: len={} sim_frozen={} dt={:.4}", frame_times.len(), simulation_frozen, raw_dt);
-                    }
                 }
 
                 if title_update_timer.elapsed().as_secs_f32() >= 0.3 && frame_times.len() > 20 {
                     title_update_timer = Instant::now();
-                    eprintln!("TITLE UPDATE: frame_times={} chunks={}", frame_times.len(), chunk_buffers.len());
                     let mut sorted_times: Vec<f32> = frame_times.iter().cloned().collect();
                     sorted_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
@@ -1254,15 +1256,24 @@ fn main() {
                                     is_removing: false,
                                 });
                             }
-                            cull_revision = cull_revision.wrapping_add(1);
                         }
+                        // Section connectivity may have changed (or a chunk mesh
+                        // disappeared), so invalidate the cave flood-fill cache.
+                        cull_revision = cull_revision.wrapping_add(1);
 
-                        for dz in -1..=1 {
-                            for dx in -1..=1 {
-                                if dx == 0 && dz == 0 { continue; }
-                                let npos = (pos.0 + dx, pos.1 + dz);
-                                if world.chunks.contains_key(&npos) {
-                                    pending_remesh.insert(npos);
+                        // A newly loaded chunk changes the border/AO halo of its
+                        // neighbours, so rebuild them once. Remeshes already
+                        // incorporate the current neighbours and must not re-dirty
+                        // the whole neighbourhood (which caused an endless
+                        // remesh -> upload feedback loop).
+                        if result.from_load {
+                            for dz in -1..=1 {
+                                for dx in -1..=1 {
+                                    if dx == 0 && dz == 0 { continue; }
+                                    let npos = (pos.0 + dx, pos.1 + dz);
+                                    if world.chunks.contains_key(&npos) {
+                                        pending_remesh.insert(npos);
+                                    }
                                 }
                             }
                         }
@@ -1534,7 +1545,7 @@ fn main() {
                 let render_cpu_start = Instant::now();
 
                 // ---- RAY-CAST CHUNK OCCLUSION (cached) ----
-                let ray_visible: Option<HashSet<(i32, i32)>> = if settings.culling.uses_ray() {
+                let ray_visible: Option<&HashSet<(i32, i32)>> = if settings.culling.uses_ray() {
                     let key = RayCacheKey {
                         eye: [
                             (eye.x * 0.25).floor() as i32,
@@ -1566,7 +1577,7 @@ fn main() {
                         );
                         ray_cache_key = Some(key);
                     }
-                    ray_cache_visible.clone()
+                    ray_cache_visible.as_ref()
                 } else {
                     None
                 };
@@ -1579,12 +1590,20 @@ fn main() {
                     eye_cell[2] >> 4,
                     (eye_cell[1].clamp(0, chunk::CHUNK_HEIGHT as i32 - 1) >> 4) as u8,
                 );
-                let cave_visible: Option<HashSet<culling::SectionKey>> = if settings.culling.uses_cave() {
-                    let cache_key = (camera_section, cull_revision);
+                let cave_visible: Option<&culling::SectionVisibility> = if settings.culling.uses_cave() {
+                    let cache_key = (camera_section, settings.render_distance, cull_revision);
                     if cave_cache_key != Some(cache_key) {
+                        let flood_margin = settings.render_distance.max(1) + 2;
+                        let flood_bounds = (
+                            camera_section.0 - flood_margin,
+                            camera_section.0 + flood_margin,
+                            camera_section.1 - flood_margin,
+                            camera_section.1 + flood_margin,
+                        );
                         cave_cache_visible = culling::build_reachable_sections(
                             camera_section,
                             camera_in_opaque,
+                            flood_bounds,
                             |cx, cz, sy| {
                                 // Unmeshed chunks are treated as fully open so
                                 // streaming never punches holes in the world.
@@ -1599,7 +1618,7 @@ fn main() {
                         );
                         cave_cache_key = Some(cache_key);
                     }
-                    cave_cache_visible.clone()
+                    cave_cache_visible.as_ref()
                 } else {
                     None
                 };
@@ -1648,7 +1667,7 @@ fn main() {
                                     continue;
                                 }
                                 if let Some(cave_vis) = cave_visible.as_ref() {
-                                    if !cave_vis.contains(&(cx, cz, sy as u8)) {
+                                    if !cave_vis.contains((cx, cz, sy as u8)) {
                                         continue;
                                     }
                                 }
@@ -1959,12 +1978,14 @@ fn main() {
                 frame_slot = (frame_slot + 1) % MAX_FRAMES_IN_FLIGHT;
 
                 // Frame pacing: the Video Settings FPS limit, or an automatic
-                // 30 FPS cap while the window is unfocused.
+                // 30 FPS cap while the window is unfocused. Target the start of
+                // this frame plus the interval so the frame's CPU/GPU work is
+                // included in the period instead of being added on top of it.
                 let limit = if window_focused { settings.fps_limit } else { 30 };
                 next_frame_deadline = if limit == 0 {
                     None
                 } else {
-                    Some(Instant::now() + Duration::from_secs_f32(1.0 / limit as f32))
+                    Some(now + Duration::from_secs_f32(1.0 / limit as f32))
                 };
             }
             Event::AboutToWait => {

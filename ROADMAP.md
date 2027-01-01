@@ -1,177 +1,220 @@
 # Truck Optimization Roadmap
 
-Last updated: 2026-12-31
+Last updated: 2027-01-01
 
 ## Current Goal
 
-Continue the Rust/Vulkan Minecraft-like voxel engine optimization in `/media/dhokla/Linux/truck`:
+Completed the requested Rust/Vulkan voxel-engine optimization pass in
+`/media/dhokla/Linux/truck`:
 
-1. Keep LOD away from the player (LOD start setting, default 8 chunks).
-2. Keep the Options UI organized like Minecraft's categorized menus.
-3. Keep the stronger chunk culling (ray-cast occlusion) for holes / sky views.
-4. Fix the reported overall FPS regression after the culling/menu/LOD changes.
+1. Verify the old ROADMAP cave/ray work and clean up obsolete temporary builds.
+2. Greedy meshing (full-detail + stride-2/4 LOD), packed `u32` vertices, and
+   per-corner ambient occlusion with diagonal flipping.
+3. 16x16x16 section culling, six face-direction buckets, u64 connectivity flood
+   fill, spherical smooth fog, and fog-bound AABB rejection.
+4. Front-to-back opaque sorting, back-to-front blended sorting, and internal
+   foliage/fluid face skipping.
+5. Two frames in flight, metered nearest-first GPU uploads, selectable FPS limit,
+   and an automatic 30 FPS unfocused cap.
 
-## Implemented So Far
+## Implemented
 
-### LOD start distance setting
-- `Settings.lod_start` default `8`; selectable values: `[4, 8, 12, 16]`.
-- `lod_thresholds(render_distance, lod_start)`:
-  - If `render_distance <= lod_start`: every chunk uses full detail (stride 1).
-  - Otherwise: stride 1 within `lod_start`, stride 2 until midpoint of `[lod_start, render_distance]`, stride 4 beyond.
-- Per-chunk hysteresis and per-frame LOD rebuild budget retained.
-- Shown in the window title as `LODStart <n>`.
+### Meshing, vertices, and AO
+Files: `src/mesher.rs`, `src/chunk.rs`, `src/renderer.rs`
+- `PackedVertex` is a single `u32`: section-local `x:5, y:5, z:5`, face `dir:3`
+  (`0..5`), per-corner `ao:2`, atlas `tile:6` (bits `0..4 / 5..9 / 10..14 /
+  15..17 / 18..19 / 20..25`). The world vertex shader unpacks the same layout.
+- Full-detail chunks use greedy meshing per 16x16x16 section and face direction;
+  LOD stride-2/4 chunks also greedily merge top and wall quads.
+- Per-corner AO is sampled from the chunk + neighbor halo and the quad diagonal
+  is flipped when `ao[0] + ao[2] > ao[1] + ao[3]` to avoid anisotropy.
+- Cutout-only sections (e.g. leaf canopies above logs) are no longer skipped by
+  the full-detail mesher (`any_non_air` check).
+- Fixed LOD wall face orientation (`dir ^ 1` for outward direction) which
+  removed the large triangular/striped wall artifacts visible at RD12.
+- Atlas sampling uses exact `texelFetch` tiles with `fract(v_uv)` and per-block
+  UV spans on greedy quads, so tiled greedy quads do not bleed across tiles.
+- `face_visible` hides identical non-opaque neighbor faces, covering leaf-leaf
+  and (future) water-water internal faces. Identical solids are hidden as well.
 
-### Minecraft-style categorized menus
-Pages:
-- **Game Menu (Pause)**: Back to Game, Options, Quit to Desktop
-- **Options**: Video Settings, Controls, World & Time, Done
-- **Video Settings**: Render Distance, LOD Start Distance, FOV, VSync, Chunk Threads, Render Threads, Ray Culling, Done
-- **Controls**: Mouse Sensitivity, Key Binds, Done
-- **World & Time**: Time of Day, Time Flow, Game Mode, Done
-- **Key Binds**: scrollable bind list
+### 16x16x16 section culling + fog
+Files: `src/culling.rs`, `src/main.rs`, `src/mesher.rs`, `src/renderer.rs`
+- Every chunk mesh stores 32 vertical 16³ sections. Each section stores
+  `has_geometry`, index ranges for 3 render passes × 6 face directions, and a
+  u64 6×6 face-connectivity mask.
+- Per-frame culling runs per section:
+  - frustum AABB rejection
+  - fog-bound AABB rejection (`nearest_aabb_distance_sq > fog_end²`)
+  - conservative back-facing bucket mask from camera vs section AABB
+  - ray-cast chunk occlusion (cached)
+  - Sodium-style 6-face connectivity flood fill from the camera section
+- Flood fill uses dense bitsets and a bounded box (`render_distance + 2` margin)
+  so unloaded chunks cannot expand it unbounded. Section connectivity treats
+  leaves/fluids as air-like, and the flood marks both reachable air sections
+  and the neighboring wall sections that can contain visible cave geometry.
+- `CullingMode` (Video Settings -> Culling) cycles
+  `RAY+CAVE`, `RAY`, `FRUSTUM+CAVE`, `FRUSTUM`.
+- Fog is spherical (radial distance) and uses `smoothstep` from
+  `fog_start = 0.75 * fog_end` to `fog_end = render_distance * 16`. Whole chunk
+  and section AABBs beyond `fog_end` are rejected.
+- Surface/cave split (`surface_index_count`, `terrain_map`) is obsolete: the
+  old >2-chunk cave gating and terrain snapshot maps were replaced by
+  per-section visibility. Cliffside cave openings and overhangs connected to
+  surface air are therefore not distance-gated; cave walls adjacent to
+  reachable air sections are included conservatively.
 
-Other menu work:
-- Shared `MenuLayout`/`menu_layout` geometry for rendering and mouse clicks.
-- Fixed Back navigation (`KeyBinds -> Controls -> Options -> Pause`).
-- Added missing glyphs (`. | / & _`) and fixed footer overflow.
-- Added labels/title fields for mode, time, culling mode, and LOD start.
+### Draw order, frames in flight, upload metering, pacing
+Files: `src/main.rs`, `src/renderer.rs`, `src/gui.rs`
+- Opaque and cutout section draws are sorted front-to-back; blended/fluid draws
+  are sorted back-to-front. The blended pipeline is wired in and reserved for
+  fluids (the engine currently has no water block definition, so there is no
+  water geometry to render yet; the shared face culling rule is already present).
+- `MAX_FRAMES_IN_FLIGHT = 2`; each swapchain framebuffer has its own depth image
+  (fixes Vulkan validation failure when two frames are concurrently in flight).
+- Completed chunk meshes are sorted nearest-first and at most
+  `MAX_CHUNK_UPLOADS_PER_FRAME = 2` are uploaded per frame. Local block edits
+  still remesh synchronously.
+- Remesh results no longer dirty all eight neighbors (`from_load` flag), fixing
+  the remesh -> upload feedback loop that kept `UploadQ` high and FPS low.
+- Video Settings -> FPS Limit cycles `UNLIMITED / 60 / 75 / 90 / 120` (default
+  `UNLIMITED` with VSync off). Frame pacing targets the frame start + interval,
+  so CPU/GPU work is not added on top of the sleep interval. Unfocused windows
+  are automatically capped at 30 FPS.
+- Added the missing `+` menu glyph (`RAY+CAVE` used to render a placeholder box).
 
-### Ray-cast chunk occlusion culling
-File: `src/culling.rs`
-- Casts a coarse screen-grid of 3D voxel rays through the current view frustum.
-- Marks a chunk only when a ray actually hits an opaque block.
-- Expands visible hits by a conservative one-chunk border.
-- Transparent blocks (leaves/water) do not stop rays.
-- Skips culling (`None` fallback to frustum) when camera eye is inside an opaque block or `render_distance <= 1`.
-- Ray grid scales with render distance: `rays_y = (render_distance * 2).clamp(16, 26)`.
-- Parallelized through the render thread pool.
-- Toggleable via **Video Settings -> Ray Culling**; title shows `Cull RAY` / `Cull FRUSTUM`.
-- Added `Chunk.max_height` and a fast skip in ray traversal when a ray is above the chunk's highest terrain.
+### Ray visibility cache and invalidation
+Files: `src/main.rs`
+- `RayCacheKey` covers quantized eye position, quantized view direction, player
+  chunk, render distance, FOV, aspect ratio, and `world_ray_revision`.
+- `world_ray_revision` increments on block edits (via affected chunk remesh),
+  fresh chunk loads, completed chunk unloads, and therefore invalidates ray
+  visibility after world changes. Camera/FOV/aspect/render-distance changes are
+  keyed directly. Time changes do not affect geometric visibility, and the sky
+  clock updates do not require a ray-cache invalidation.
+- Cave visibility cache keys on `(camera_section, render_distance,
+  cull_revision)`; `cull_revision` bumps after meshes/connectivity change, on
+  edits, loads, and unloads.
 
-### Ray visibility cache + cave/surface mesh split (recent FPS work)
-File: `src/main.rs`, `src/chunk.rs`
-- Added `RayCacheKey` caching of ray visibility results:
-  - Quantizes eye position to 4-block buckets and view direction to ~3.6 degrees.
-  - Includes player chunk, render distance, FOV, aspect ratio, and `world_ray_revision`.
-  - `world_ray_revision` increments on block edits, fresh chunk loads, and finished chunk unloads.
-- Added `Chunk.terrain_map` (base terrain surface saved before tree decoration).
-- Added `ChunkMesh` with `surface_index_count`:
-  - Surface indices come first, underground/cave indices follow with adjusted vertex offsets.
-  - Cave faces are workspaces that are at least 10 blocks below the terrain surface.
-- Cave meshes are only submitted when:
-  - The player is underground (`eye.y < player_surface - 1.0`), or
-  - The chunk is within Chebyshev distance 2 of the player (nearby cave mouths/holes).
-- Enclosed local-air occlusion meshes render the full mesh when active.
-- `src/renderer.rs` shader changes were tested and reverted to preserve the original look.
+### LOD and menus
+- `Settings.lod_start` default `8`, values `[4, 8, 12, 16]`; full detail within
+  `lod_start`, stride 2 until the midpoint, stride 4 beyond; hysteresis and
+  per-frame rebuild budget retained.
+- Categorized menus: Pause, Options, Video Settings (Render Distance, LOD Start,
+  FOV, VSync, FPS Limit, Chunk Threads, Render Threads, Culling, Done),
+  Controls, World & Time, Key Binds. `+` glyph and all other menu labels render
+  correctly.
+- `/tmp/opencode/oldbuild` was absent during cleanup; no partial old build or
+  stale temp directories remain.
 
-## Benchmark Results / Measurements
+## Verification (2027-01-01)
 
-### Cave geometry breakdown (synthetic stats)
-- Average full-detail chunk vertices with caves: **7202**
-- Average full-detail chunk vertices without cave faces: **2526**
-- Cave faces were **~64.9%** of full-detail mesh vertices.
+Build:
+- `cargo check` clean (no warnings).
+- Final `CARGO_INCREMENTAL=0 cargo build` succeeds with zero Rust warnings and
+  no shader compile errors (`Finished dev profile ... in 1m 27s`).
+- Final binary smoke test on 1280x720: default scene settles to `UploadQ 0`,
+  `31/113` visible/total chunks, 81 sections, 55,180 visible verts,
+  **85.8 FPS** and **43.5 median 1% frame time** on the final build.
 
-### Ray culling vs frustum culling
-Earlier RD12 test:
-- Ray culling ON: **89 visible chunks, ~395k vertices**
-- Frustum only: **150 visible chunks, ~600k vertices**
+Automated runtime checks (X11/XTest, 1280x720 native window):
+- Fresh spawn settles (`UploadQ 0`, 113 chunk buffers at RD6) and title stats
+  update; no panics or Vulkan validation errors in logs.
+- Hotkeys: `V` toggles Creative/Spectator and back; `]` / `[` advance/reverse
+  time; `T` freezes/resumes time flow.
+- Key rebinding: Video -> Controls -> Key Binds rebinds Toggle Spectator from
+  `V` to `G`; afterwards `V` does nothing and `G` toggles Spectator, proving the
+  bind and menu persistence work.
+- Block edit in Creative: left click breaks the targeted block (geometry and
+  visible vertices changed, hole visible in screenshot); right click places a
+  grass block back (view/geometry changed again). This also exercises ray/cave
+  cache invalidation on edits.
+- Video Settings FPS limits (measured medians): `60 -> 59.4`, `75 -> 73.2`,
+  `90 -> 86.5`, `120 -> 104.6` (GPU ceiling ~105-107 FPS at 720p),
+  `UNLIMITED -> 106.5`.
+- Unfocused window cap: focusing another X window drops the game to `29.9 FPS`
+  median (cap 30); refocusing restores unlimited speed.
+- Menus render correctly (Pause, Options, Video, Controls, Key Binds);
+  `RAY+CAVE` now shows the plus glyph.
+- LOD transitions verified visually and in title stats:
+  - RD6 / LODStart 8: `LOD F/L2/L4 83/0/0` (all full detail)
+  - RD6 / LODStart 4: `LOD F/L2/L4 45/26/10` (then restores to `79/0/0`)
+  - RD8 / LODStart 4: `LOD F/L2/L4 51/39/27`, 49/197 chunks, 117 sections,
+    46,368 visible verts, 93.2 FPS median / 40.8 1% median
+  - RD12 / LODStart 8: `LOD F/L2/L4 122/33/88`, 86/441 chunks, 243 sections,
+    91,088 visible verts, 66.8 FPS median / 32.4 1% median
+  - No triangular spikes or severe stitching artifacts in RD8/LOD4 or
+    RD12/LOD8 gameplay screenshots; distant terrain fades smoothly into fog.
+- Culling comparison at the default RD6 camera:
+  - `RAY+CAVE`: 31/113 visible chunks, 77 sections, 50,356 visible verts
+  - `RAY`: 31/113, 77 sections, 50,356 verts (same on open surface)
+  - `FRUSTUM+CAVE`: 35/113, 85 sections, 53,976 verts
+  - `FRUSTUM`: 35/113, 85 sections, 53,976 verts
+  - Cave culling removes nothing on connected surface air (conservative for
+    cliffside cave openings/overhangs); the flood-fill wall-neighbor rule keeps
+    caves reachable beyond 2 chunks visible.
 
-At RD6 / LODStart 8 before ray cache:
-- `RAY L8 RD6`: 32 visible chunks, 226,128 verts, ~105 FPS, CPU Render ~0.7 ms
-- `FRUST L4 RD6`: 36 visible chunks, 146,208 verts, ~120 FPS, CPU Render ~0.3 ms
-- `RAY L4 RD6`: 32 visible chunks, 144,252 verts, ~115 FPS, CPU Render ~1.2 ms
-- Observation: ray culling saved chunks/verts but its per-frame CPU cost was a net small loss in a static surface view.
+## Benchmark Results
 
-### After ray cache + cave split (current build)
-At default spawn (1280x720, RD6, LODStart 8, ray culling ON):
-- **~104.5 FPS** (samples: 102-107), 32 visible chunks
-- Drawn vertices reported: **114,592** (down from 226,128)
-- CPU Render: **~0.40-0.61 ms** (down from ~0.7-1.2 ms), confirming ray caching removed most per-frame ray cost.
-- 640x360: **~171 FPS**, suggesting substantial fill-rate/compositor/GPU pixel cost at 1280x720.
+Native 1280x720 debug build (`opt-level = 1`), `vsync = false`,
+`FPS Limit = Unlimited`, focused window, 4-core Haswell / Intel HD 4400
+(Haswell Vulkan). FPS is averaged over the rolling 120-frame title window;
+1% low is the title's worst-1% frame sample. System load varies on the desktop,
+so median values from clean runs are reported with observed ranges.
 
-### System/load noise and old reference
-- FPS varied significantly with system load (observed ~77 FPS under load average ~3.9, ~105 FPS under lighter load).
-- An older backup screenshot (pre-current LOD/culling changes, old LOD thresholds) showed **135 FPS**, 36 chunks, **66,828 verts**, CPU Render 0.47 ms.
-- Reason for old higher FPS: old LOD started at `0.45 * render_distance` (2.7 chunks at RD6), while new default `LODStart=8` means RD6 renders all chunks at full detail.
-- Cave split halved vertex count but did **not** measurably increase 720p FPS in current runs -> current 720p ceiling is not vertex-bound. Likely GPU fragment/fill/compositor cost or system load; needs deeper profiling.
-- Attempted old-binary comparison build was interrupted; `/tmp/opencode/oldbuild` may contain partial build artifacts.
+### Default spawn: RD6, LODStart 8, RAY+CAVE
+- **89.1 FPS median** (min 88.0, max 90.0), **1% low median 34.0**
+  (min 30.9; includes streaming/remesh transients); later focused repeat
+  reached ~104-107 FPS under lighter system load.
+- Visible chunks: **32 / 113** (`Chunks visible/total`)
+- Visible sections: **83**
+- Visible vertices: **55,704**
+- LOD: `83 / 0 / 0` (all full detail at RD6 because `LODStart = 8`)
+- CPU render: **~1.2-2.5 ms**, upload queue `0`.
 
-### Functional verification already done
-- Menu navigation, LOD start cycling, ray culling toggle, World time presets/±30m, time flow toggle, game-mode toggle tested previously (`/tmp/opencode/test_new.py` passed).
-- Gameplay hotkeys `V`, `[`, `]`, `T` tested (`/tmp/opencode/test_hotkeys.py` passed after timing adjustments).
-- LOD runtime examples:
-  - RD6 / LODStart 8: `LOD F/L2/L4 32/0/0` (all full)
-  - RD12 / LODStart 8: `LOD F/L2/L4 47/9/30`
-  - RD12 / LODStart 12: `LOD F/L2/L4 86/0/0`
-- Source has no remaining `TRUCK_DEBUG`/`DBGPOS` diagnostics.
-- Build after current cave split/ray cache succeeded with `CARGO_INCREMENTAL=0 cargo build`; only two pre-existing dead-code warnings remain.
+### RD8 / LODStart 4 (mixed LOD)
+- **93.2 FPS median**, **1% low median 40.8**
+- Chunks 49 / 197, sections 117, visible verts 46,368
+- LOD `51 / 39 / 27`
 
-## Important Current State
+### RD12 / LODStart 8 (far view with stride-2/4 LOD)
+- **66.8 FPS median**, **1% low median 32.4**
+- Chunks 86 / 441, sections 243, visible verts 91,088
+- LOD `122 / 33 / 88`
 
-- Latest binary: `target/debug/truck` built after cave-split + ray-cache changes.
-- Modified files from original backup:
-  - `src/gui.rs` (menus/settings)
-  - `src/main.rs` (LOD start, ray culling integration, cave split draw logic, ray cache)
-  - `src/chunk.rs` (terrain_map, ChunkMesh cave split, mesher changes)
-  - `src/culling.rs` (new)
-  - plus earlier changes: `src/sky.rs`, `src/keybinds.rs`, `src/player.rs`, `src/game_mode.rs`, `src/world.rs`, `src/terrain.rs`, `src/caves.rs`, `src/worldgen.rs`, `src/renderer.rs` (fog range only).
-- Settings defaults: render_distance 6, lod_start 8, chunk_build_threads 4, render_threads auto (4 on this 4-core machine), fov 85, vsync false, mouse_sensitivity 0.15, ray_culling true.
-- Title format includes:
-  `... | FPS ... | Chunks X/Y | Verts ... | LOD F/L2/L4 a/b/c | AirVis ON/OFF | Cull RAY/FRUSTUM | CPU Render ... | Mesh ... | Build 4T | Render 4T | Dist N | LODStart N | FOV ...`
-- Cave draw rule: cave ranges only drawn for near chunks (Chebyshev <= 2) or when player is underground.
+### Vertices before / after (RD6 default view)
+- Before greedy meshing/section culling (older ROADMAP baseline):
+  **226,128 visible verts**, 32 chunks, ~105 FPS.
+- After cave/surface index split (previous milestone):
+  **114,592 visible verts**, 32 chunks, ~104.5 FPS, CPU render ~0.4-0.6 ms.
+- Current greedy meshing + packed u32 vertices + section culling + fog:
+  **55,704 visible verts** (about **75% below** the 226k baseline and about
+  **51% below** the 114k cave-split build), 83 sections, CPU render ~1.2-2.5 ms.
 
-## Roadmap / Next Steps
+### Notes on benchmark environment
+- Earlier measurements swung from ~77 FPS under high desktop load to ~105-135
+  FPS when idle; the title FPS is a rolling average, and the 1% low is sensitive
+  to streaming bursts and FPS-limit tests.
+- At RD6 the default `LODStart = 8` keeps every chunk full detail, unlike the
+  old 0.45*render_distance LOD start used by the 135 FPS reference run, so
+  current geometry is different.
+- FPS limit and unfocused cap verification numbers above were measured with the
+  same native 1280x720 window.
 
-### P0: Verify current cave split + ray cache build
-- [ ] Re-run `/tmp/opencode/test_new.py` (menus, LOD cycling, ray toggle, World settings).
-- [ ] Re-run `/tmp/opencode/test_hotkeys.py` (`V`, `[`, `]`, `T`).
-- [ ] Verify caves remain visible when:
-  - walking/falling into a cave,
-  - looking down a nearby cave mouth/hole from the surface,
-  - using Spectator mode to fly underground.
-- [ ] Verify ray cache invalidates correctly on:
-  - block edits,
-  - chunk streaming/loading/unloading,
-  - render distance/FOV/resize changes,
-  - toggling Ray Culling.
-- [ ] Check for visual popping while turning/moving (ray cache quantization 4 blocks / ~3.6°).
+## Remaining / Notes
+- No water block exists in the current block registry; `RenderLayer::Blended`,
+  the blended pipeline, back-to-front sorting, and identical fluid face culling
+  are implemented and ready for one. Water-water face hiding is covered by
+  `face_visible` once a water block is added.
+- The cave flood fill is conservative on open surfaces; it is intended to cull
+  fully enclosed air pockets/sections while never dropping reachable cliffside
+  cave geometry.
+- Temporary test scripts, logs, screenshots, and `/tmp/opencode/oldbuild` were
+  cleaned up after verification.
 
-### P1: Finish FPS regression investigation
-- [ ] Measure with system idle / controlled load; run multiple repeats and report median + 1% low.
-- [ ] Optional: finish building old backup under `/tmp/opencode/oldbuild` (package `truck_old`, shared target dir) and compare same session/conditions.
-- [ ] Profile 720p GPU/fill/compositor bottleneck:
-  - test opaque vs alpha-test pipeline split to avoid `discard` affecting all terrain,
-  - check whether Cinnamon/compositor or swapchain presentation is capping FPS,
-  - consider reducing fragment texture fetch cost / overdraw,
-  - check Intel GPU utilization/frequency if tools available.
-- [ ] Re-evaluate ray culling:
-  - keep cache; measure cache hit rate while walking/turning,
-  - ensure it is net-positive vs frustum in common views and clearly positive in holes/up views,
-  - consider tuning ray grid / quantization only if visual correctness verified.
-
-### P2: Further geometry / LOD tuning
-- [ ] Keep requested default behavior: LOD starts at 8/12 chunks; at RD6 all chunks stay full detail.
-- [ ] If more FPS is needed, optimize full-detail rendering rather than relaxing LOD distance.
-- [ ] Consider whether cave-near radius (currently 2 chunks) should be tuned for visual safety vs savings.
-- [ ] Consider optimizing transparent foliage greedy meshing (currently emitted per block).
-- [ ] Consider reducing full-detail surface mesh cost further if profiling shows vertex/draw cost matters.
-
-### P3: Cleanup and final verification
-- [ ] Remove/ignore temporary `/tmp/opencode` test scripts and partial old build if not needed.
-- [ ] Ensure no stray `truck` processes are running before tests (`pkill -x truck`, never `pkill -f target/debug/truck`).
-- [ ] Run final `CARGO_INCREMENTAL=0 cargo build` and final sequential smoke test.
-- [ ] Report final changes and measured results.
-
-## Test / Build Notes
-- Use `CARGO_INCREMENTAL=0 cargo build` for reliable final builds (slow, ~2-5 min on this machine).
+## Build / Test Notes
+- Use `CARGO_INCREMENTAL=0 cargo build` for final verification (slow, several
+  minutes on this 4-core machine; incremental builds are ~1-2 minutes).
 - `cargo check` is faster for compile validation.
-- Do not run two `truck` instances simultaneously in automated tests; they interfere with title/FPS checks.
-- Useful test scripts:
-  - `/tmp/opencode/test_new.py`
-  - `/tmp/opencode/test_hotkeys.py`
-  - `/tmp/opencode/test_lod.py`
-  - `/tmp/opencode/bench4.py`
-  - `/tmp/opencode/bench5.py`
-  - `/tmp/opencode/shot_now.py`
-- Original untouched source backup: `/tmp/opencode/src-backup-1798724135/`
-- Current cave-split/ray-cache pre-edit backups: `/tmp/opencode/chunk_before_cavesplit.rs`, `/tmp/opencode/main_before_cavesplit.rs`
+- Do not run two `truck` instances simultaneously in automated tests.
+- Ignore harmless `xkbcommon` Compose-file warnings and
+  `MESA-INTEL: warning: Haswell Vulkan support is incomplete` on this system.

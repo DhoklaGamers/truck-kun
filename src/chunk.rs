@@ -159,11 +159,6 @@ pub(crate) fn column_index(x: usize, z: usize) -> usize {
     x + CHUNK_SIZE * z
 }
 
-#[inline]
-pub(crate) fn terrain_height(world_x: i32, world_z: i32, terrain: &crate::terrain::TerrainGenerator) -> usize {
-    terrain.sample(world_x, world_z).height
-}
-
 impl Chunk {
     pub fn generate_terrain(chunk_x: i32, chunk_z: i32) -> Self {
         let mut blocks = vec![BlockType::Air; CHUNK_SIZE * CHUNK_HEIGHT * CHUNK_SIZE];

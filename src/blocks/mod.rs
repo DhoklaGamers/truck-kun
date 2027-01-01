@@ -10,6 +10,9 @@ use crate::textures::{
 };
 
 #[derive(Clone, Copy, Debug)]
+// `name`/`hardness` are reserved for inventory and mining UI; keep them as part
+// of the block registry even though the current HUD does not display them yet.
+#[allow(dead_code)]
 pub struct BlockDefinition {
     pub id: BlockType,
     pub name: &'static str,
