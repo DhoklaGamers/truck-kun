@@ -207,18 +207,18 @@ pub mod world_vs {
 
             layout(push_constant) uniform PushConstants {
                 mat4 mvp;
-                vec4 origin; // xyz section origin, w visibility
+                vec4 origin; // xyz chunk origin, w visibility
                 vec4 sun;    // xyz sun direction, w fog start
                 vec4 cam;    // xyz camera position, w fog end
             } pc;
 
             void main() {
                 uint x = data & 31u;
-                uint y = (data >> 5u) & 31u;
-                uint z = (data >> 10u) & 31u;
-                uint dir = (data >> 15u) & 7u;
-                uint ao = (data >> 18u) & 3u;
-                uint tile = (data >> 20u) & 63u;
+                uint z = (data >> 5u) & 31u;
+                uint y = (data >> 10u) & 1023u;
+                uint dir = (data >> 20u) & 7u;
+                uint ao = (data >> 23u) & 3u;
+                uint tile = (data >> 25u) & 63u;
 
                 vec3 local = vec3(float(x), float(y), float(z));
                 vec3 world_pos = pc.origin.xyz + local;

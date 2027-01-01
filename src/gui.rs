@@ -7,32 +7,68 @@ use crate::sky::Sky;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CullingMode {
-    RayCave,
-    Ray,
-    FrustumCave,
+    All,
+    Both,
     Frustum,
+    Occlusion,
+    Cave,
+    None,
 }
 
 impl CullingMode {
-    pub const ALL: [CullingMode; 4] = [Self::RayCave, Self::Ray, Self::FrustumCave, Self::Frustum];
+    pub const ALL: [CullingMode; 6] = [
+        Self::All,
+        Self::Both,
+        Self::Frustum,
+        Self::Occlusion,
+        Self::Cave,
+        Self::None,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::RayCave => "RAY+CAVE",
-            Self::Ray => "RAY",
-            Self::FrustumCave => "FRUSTUM+CAVE",
+            Self::All => "ALL",
+            Self::Both => "BOTH",
             Self::Frustum => "FRUSTUM",
+            Self::Occlusion => "OCCLUSION",
+            Self::Cave => "CAVE",
+            Self::None => "NONE",
         }
     }
 
     #[inline]
-    pub fn uses_ray(self) -> bool {
-        matches!(self, Self::RayCave | Self::Ray)
+    pub fn uses_frustum(self) -> bool {
+        matches!(self, Self::All | Self::Both | Self::Frustum)
+    }
+
+    #[inline]
+    pub fn uses_occlusion(self) -> bool {
+        matches!(self, Self::All | Self::Both | Self::Occlusion)
     }
 
     #[inline]
     pub fn uses_cave(self) -> bool {
-        matches!(self, Self::RayCave | Self::FrustumCave)
+        matches!(self, Self::All | Self::Cave)
+    }
+
+    #[inline]
+    pub fn uses_section_culling(self) -> bool {
+        matches!(self, Self::All | Self::Cave)
+    }
+
+    #[inline]
+    pub fn uses_face_buckets(self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    #[inline]
+    pub fn uses_section_frustum(self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    #[inline]
+    pub fn uses_fog_aabb(self) -> bool {
+        !matches!(self, Self::None)
     }
 
     fn cycle(self, dir: isize) -> Self {
@@ -78,7 +114,7 @@ impl Default for Settings {
             fov: 85.0,
             vsync: false,
             mouse_sensitivity: 0.15,
-            culling: CullingMode::RayCave,
+            culling: CullingMode::All,
             fps_limit: 0,
         }
     }

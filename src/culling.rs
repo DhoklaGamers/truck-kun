@@ -4,7 +4,9 @@ use glam::Vec3;
 use rayon::prelude::*;
 
 use crate::blocks;
-use crate::chunk::{BlockType, Chunk, CHUNK_HEIGHT, CHUNK_SIZE};
+use crate::chunk::{
+    BlockType, Chunk, SectionMesh, ALL_FACE_BITS, CHUNK_HEIGHT, CHUNK_SIZE, SECTION_COUNT,
+};
 use crate::world::World;
 
 /// Low-resolution voxel ray grid used as a cheap coarse occlusion/depth test.
@@ -334,9 +336,21 @@ pub fn nearest_aabb_distance_sq(eye: Vec3, min: Vec3, max: Vec3) -> f32 {
 #[inline]
 pub fn face_bucket_mask(eye: Vec3, min: Vec3, max: Vec3) -> u8 {
     let mut mask = 0b0011_1111u8;
-    if eye.x > max.x { mask &= !(1 << 1); } else if eye.x < min.x { mask &= !(1 << 0); }
-    if eye.y > max.y { mask &= !(1 << 3); } else if eye.y < min.y { mask &= !(1 << 2); }
-    if eye.z > max.z { mask &= !(1 << 5); } else if eye.z < min.z { mask &= !(1 << 4); }
+    if eye.x > max.x {
+        mask &= !(1 << 1);
+    } else if eye.x < min.x {
+        mask &= !(1 << 0);
+    }
+    if eye.y > max.y {
+        mask &= !(1 << 3);
+    } else if eye.y < min.y {
+        mask &= !(1 << 2);
+    }
+    if eye.z > max.z {
+        mask &= !(1 << 5);
+    } else if eye.z < min.z {
+        mask &= !(1 << 4);
+    }
     mask
 }
 
@@ -355,11 +369,9 @@ fn section_across(key: SectionKey, face: usize) -> Option<SectionKey> {
     }
 }
 
-
 /// Dense bitset of visible 16x16x16 sections inside a finite box around the
 /// camera. Dense storage avoids tens of thousands of SipHash allocations per
-/// flood fill while streaming (the set is rebuilt whenever connectivity
-/// changes).
+/// flood fill while streaming.
 pub struct SectionVisibility {
     min_cx: i32,
     min_cz: i32,
@@ -372,7 +384,7 @@ impl SectionVisibility {
     #[inline]
     pub fn contains(&self, section: SectionKey) -> bool {
         let (cx, cz, sy) = section;
-        if sy as usize >= crate::chunk::SECTION_COUNT {
+        if sy as usize >= SECTION_COUNT {
             return false;
         }
         let ix = cx - self.min_cx;
@@ -391,6 +403,77 @@ impl SectionVisibility {
     }
 }
 
+/// Owned connectivity snapshot that can be moved to a worker thread. Sections
+/// without full-detail mesh metadata are treated as fully open, which is
+/// conservative (shows more geometry, never punches holes while streaming).
+pub struct CaveSnapshot {
+    camera_section: SectionKey,
+    camera_in_opaque: bool,
+    bounds: (i32, i32, i32, i32),
+    nx: usize,
+    nz: usize,
+    connectivity: Vec<u64>,
+}
+
+impl CaveSnapshot {
+    pub fn new(
+        camera_section: SectionKey,
+        camera_in_opaque: bool,
+        bounds: (i32, i32, i32, i32),
+    ) -> Self {
+        let nx = (bounds.1 - bounds.0 + 1).max(0) as usize;
+        let nz = (bounds.3 - bounds.2 + 1).max(0) as usize;
+        Self {
+            camera_section,
+            camera_in_opaque,
+            bounds,
+            nx,
+            nz,
+            connectivity: vec![ALL_FACE_BITS; nx * nz * SECTION_COUNT],
+        }
+    }
+
+    #[inline]
+    pub fn contains_chunk(&self, cx: i32, cz: i32) -> bool {
+        cx >= self.bounds.0
+            && cx <= self.bounds.1
+            && cz >= self.bounds.2
+            && cz <= self.bounds.3
+    }
+
+    pub fn set_chunk(&mut self, cx: i32, cz: i32, sections: &[SectionMesh]) {
+        if !self.contains_chunk(cx, cz) || sections.len() != SECTION_COUNT {
+            return;
+        }
+        let ix = (cx - self.bounds.0) as usize;
+        let iz = (cz - self.bounds.2) as usize;
+        for (sy, section) in sections.iter().enumerate() {
+            let idx = (sy * self.nz + iz) * self.nx + ix;
+            self.connectivity[idx] = section.connectivity;
+        }
+    }
+
+    #[inline]
+    fn connectivity_at(&self, cx: i32, cz: i32, sy: u8) -> Option<u64> {
+        if !self.contains_chunk(cx, cz) || sy as usize >= SECTION_COUNT {
+            return None;
+        }
+        let ix = (cx - self.bounds.0) as usize;
+        let iz = (cz - self.bounds.2) as usize;
+        let idx = (sy as usize * self.nz + iz) * self.nx + ix;
+        Some(self.connectivity[idx])
+    }
+
+    pub fn build(&self) -> Option<SectionVisibility> {
+        build_reachable_sections(
+            self.camera_section,
+            self.camera_in_opaque,
+            self.bounds,
+            |cx, cz, sy| self.connectivity_at(cx, cz, sy),
+        )
+    }
+}
+
 /// Sodium-style section visibility graph shared by cave and enclosed-air
 /// culling. Connections are 6x6 face-to-face air bitsets per section. The
 /// flood starts at the camera section and marks both air-accessible sections
@@ -406,22 +489,20 @@ pub fn build_reachable_sections<F>(
 where
     F: FnMut(i32, i32, u8) -> Option<u64>,
 {
-    // The flood fill must stay inside a finite box around the camera: unloaded
-    // chunks report every face as open (conservative while streaming), so an
-    // unbounded walk would expand forever through the empty world.
     let (min_cx, max_cx, min_cz, max_cz) = bounds;
     let nx = (max_cx - min_cx + 1).max(0) as usize;
     let nz = (max_cz - min_cz + 1).max(0) as usize;
-    let sy_count = crate::chunk::SECTION_COUNT;
     let in_bounds = |section: SectionKey| {
         section.0 >= min_cx
             && section.0 <= max_cx
             && section.1 >= min_cz
             && section.1 <= max_cz
-            && (section.2 as usize) < sy_count
+            && (section.2 as usize) < SECTION_COUNT
     };
     let local = |section: SectionKey| -> Option<(usize, usize, usize)> {
-        if !in_bounds(section) { return None; }
+        if !in_bounds(section) {
+            return None;
+        }
         Some((
             (section.0 - min_cx) as usize,
             (section.1 - min_cz) as usize,
@@ -433,7 +514,7 @@ where
     }
     connectivity(camera_section.0, camera_section.1, camera_section.2)?;
 
-    let section_count = nx * nz * sy_count;
+    let section_count = nx * nz * SECTION_COUNT;
     let mut visible = SectionVisibility {
         min_cx,
         min_cz,
@@ -445,26 +526,42 @@ where
     let mut seen = vec![0u64; (section_count * 6 + 63) / 64];
     let mut queue: VecDeque<(SectionKey, u8)> = VecDeque::new();
     for face in 0..6u8 {
-        let Some((ix, iz, sy)) = local(camera_section) else { continue; };
+        let Some((ix, iz, sy)) = local(camera_section) else {
+            continue;
+        };
         let node = ((sy * nz + iz) * nx + ix) * 6 + face as usize;
         seen[node >> 6] |= 1u64 << (node & 63);
         queue.push_back((camera_section, face));
     }
     while let Some((section, entry)) = queue.pop_front() {
-        let Some((ix, iz, sy)) = local(section) else { continue; };
+        let Some((ix, iz, sy)) = local(section) else {
+            continue;
+        };
         visible.set(ix, iz, sy);
-        let Some(conn) = connectivity(section.0, section.1, section.2) else { continue; };
+        let Some(conn) = connectivity(section.0, section.1, section.2) else {
+            continue;
+        };
         let row = (conn >> (entry as u32 * 6)) & 63;
         for exit in 0..6u8 {
-            if row & (1 << exit) == 0 { continue; }
-            let Some(neighbor) = section_across(section, exit as usize) else { continue; };
-            let Some((nix, niz, nsy)) = local(neighbor) else { continue; };
+            if row & (1 << exit) == 0 {
+                continue;
+            }
+            let Some(neighbor) = section_across(section, exit as usize) else {
+                continue;
+            };
+            let Some((nix, niz, nsy)) = local(neighbor) else {
+                continue;
+            };
             // Geometry across the air boundary (cave walls) is visible even when
             // the neighbour section contains no air of its own.
             visible.set(nix, niz, nsy);
             let neighbor_entry = exit ^ 1;
-            let Some(nconn) = connectivity(neighbor.0, neighbor.1, neighbor.2) else { continue; };
-            if ((nconn >> (neighbor_entry as u32 * 6)) & 63) == 0 { continue; }
+            let Some(nconn) = connectivity(neighbor.0, neighbor.1, neighbor.2) else {
+                continue;
+            };
+            if ((nconn >> (neighbor_entry as u32 * 6)) & 63) == 0 {
+                continue;
+            }
             let node = ((nsy * nz + niz) * nx + nix) * 6 + neighbor_entry as usize;
             let word = node >> 6;
             let bit = 1u64 << (node & 63);
@@ -476,3 +573,5 @@ where
     }
     Some(visible)
 }
+
+

@@ -46,8 +46,9 @@ pub enum BlockType {
 #[derive(BufferContents, Vertex, Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct PackedVertex {
-    /// bits 0..4 x, 5..9 y, 10..14 z (all section-local 0..=16)
-    /// bits 15..17 face direction, 18..19 corner AO, 20..25 atlas tile
+    /// bits 0..4 x, 5..9 z (both chunk-local 0..=16)
+    /// bits 10..19 y (chunk-local 0..=512)
+    /// bits 20..22 face direction, 23..24 corner AO, 25..30 atlas tile
     #[format(R32_UINT)]
     pub data: u32,
 }
@@ -55,9 +56,16 @@ pub struct PackedVertex {
 impl PackedVertex {
     #[inline]
     pub fn pack(x: u32, y: u32, z: u32, dir: u32, ao: u32, tile: u32) -> Self {
-        debug_assert!(x <= 16 && y <= 16 && z <= 16 && dir < 6 && ao < 4 && tile < 64);
+        debug_assert!(
+            x <= CHUNK_SIZE as u32
+                && y <= CHUNK_HEIGHT as u32
+                && z <= CHUNK_SIZE as u32
+                && dir < 6
+                && ao < 4
+                && tile < 64
+        );
         Self {
-            data: x | (y << 5) | (z << 10) | (dir << 15) | (ao << 18) | (tile << 20),
+            data: x | (z << 5) | (y << 10) | (dir << 20) | (ao << 23) | (tile << 25),
         }
     }
 }
@@ -81,12 +89,18 @@ pub struct IndexRange {
     pub count: u32,
 }
 
+/// Every face of a 16x16x16 section is mutually connected/visible.
+pub const ALL_FACE_BITS: u64 = (1u64 << 36) - 1;
+
 /// Per-16x16x16-section mesh metadata. Index ranges point directly into the
 /// owning chunk's index buffer. Pass 0 is opaque, pass 1 is alpha-cutout
 /// foliage, pass 2 is reserved for blended/fluid geometry.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct SectionMesh {
+    /// One range per pass and face direction.
     pub ranges: [[IndexRange; 6]; 3],
+    /// Whole-section range per pass (all six face directions together).
+    pub full_ranges: [IndexRange; 3],
     /// 6x6 face-to-face air connectivity bitmask (row-major entry*6+exit).
     pub connectivity: u64,
     pub has_geometry: bool,
@@ -95,6 +109,10 @@ pub struct SectionMesh {
 pub struct ChunkMesh {
     pub vertices: Vec<PackedVertex>,
     pub indices: Vec<u32>,
+    /// Whole-chunk index range per render pass: 0 opaque, 1 alpha-cutout,
+    /// 2 blended. Used by LOD chunks and by whole-chunk culling modes.
+    pub ranges: [IndexRange; 3],
+    /// Per-section metadata for full-detail meshes. Empty for LOD meshes.
     pub sections: Vec<SectionMesh>,
 }
 

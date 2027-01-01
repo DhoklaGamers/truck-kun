@@ -1,10 +1,8 @@
 use crate::chunk::{
-    index, BlockType, Chunk, ChunkMesh, IndexRange, Neighbors, PackedVertex, SectionMesh,
-    CHUNK_HEIGHT, CHUNK_SIZE, SECTION_COUNT, SECTION_SIZE,
+    index, neighbor_slot, BlockType, Chunk, ChunkMesh, IndexRange, Neighbors, PackedVertex,
+    SectionMesh, CHUNK_HEIGHT, CHUNK_SIZE, SECTION_COUNT, SECTION_SIZE,
 };
-use crate::chunk::neighbor_slot;
 
-pub const ALL_FACE_BITS: u64 = (1u64 << 36) - 1;
 const DIRS: [[i32; 3]; 6] = [
     [1, 0, 0],
     [-1, 0, 0],
@@ -105,14 +103,112 @@ fn cell_coord(dir: usize, slice: usize, u: usize, v: usize) -> (usize, usize, us
 
 const PASS_COUNT: usize = 3;
 
+/// Per-section, per-pass, per-face index buckets for full-detail meshes.
+/// Indices refer directly into the chunk's global vertex array.
 #[derive(Default)]
 struct RawSection {
-    vertices: Vec<PackedVertex>,
-    // [pass * 6 + face direction]
     buckets: [Vec<u32>; PASS_COUNT * 6],
 }
 
-impl RawSection {
+struct FullMeshBuilder {
+    vertices: Vec<PackedVertex>,
+    raw: Vec<RawSection>,
+}
+
+impl FullMeshBuilder {
+    fn new() -> Self {
+        Self {
+            vertices: Vec::new(),
+            raw: (0..SECTION_COUNT).map(|_| RawSection::default()).collect(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_quad(
+        &mut self,
+        sy: usize,
+        dir: usize,
+        pass: usize,
+        corners: [[u32; 3]; 4],
+        aos: [u32; 4],
+        tile: u32,
+        flip_diagonal: bool,
+    ) {
+        let base = self.vertices.len() as u32;
+        for i in 0..4 {
+            self.vertices.push(PackedVertex::pack(
+                corners[i][0], corners[i][1], corners[i][2], dir as u32, aos[i], tile,
+            ));
+        }
+        let bucket = &mut self.raw[sy].buckets[pass * 6 + dir];
+        if flip_diagonal {
+            bucket.extend_from_slice(&[base + 1, base + 2, base + 3, base + 1, base + 3, base]);
+        } else {
+            bucket.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+
+    /// Flattens buckets in pass -> section -> face-direction order. The
+    /// whole-chunk pass ranges remain contiguous, while every section and face
+    /// direction also gets its own contiguous range for section-level culling.
+    fn finish(self, chunk: &Chunk) -> ChunkMesh {
+        let total_indices: usize = self
+            .raw
+            .iter()
+            .flat_map(|s| s.buckets.iter())
+            .map(Vec::len)
+            .sum();
+        let mut indices = Vec::with_capacity(total_indices);
+        let mut sections = vec![SectionMesh::default(); SECTION_COUNT];
+        let mut ranges = [IndexRange::default(); PASS_COUNT];
+
+        for pass in 0..PASS_COUNT {
+            let pass_first = indices.len() as u32;
+            for sy in 0..SECTION_COUNT {
+                let section_first = indices.len() as u32;
+                for dir in 0..6 {
+                    let bucket = &self.raw[sy].buckets[pass * 6 + dir];
+                    let first = indices.len() as u32;
+                    indices.extend_from_slice(bucket);
+                    let count = bucket.len() as u32;
+                    sections[sy].ranges[pass][dir] = IndexRange { first, count };
+                    if count != 0 {
+                        sections[sy].has_geometry = true;
+                    }
+                }
+                let section_end = indices.len() as u32;
+                sections[sy].full_ranges[pass] = IndexRange {
+                    first: section_first,
+                    count: section_end - section_first,
+                };
+            }
+            let pass_end = indices.len() as u32;
+            ranges[pass] = IndexRange {
+                first: pass_first,
+                count: pass_end - pass_first,
+            };
+        }
+
+        for sy in 0..SECTION_COUNT {
+            sections[sy].connectivity = section_connectivity(chunk, sy);
+        }
+
+        ChunkMesh {
+            vertices: self.vertices,
+            indices,
+            ranges,
+            sections,
+        }
+    }
+}
+
+/// Whole-chunk mesh builder used by LOD terrain (no per-section metadata).
+struct LodMeshBuilder {
+    vertices: Vec<PackedVertex>,
+    buckets: [Vec<u32>; PASS_COUNT],
+}
+
+impl LodMeshBuilder {
     fn new() -> Self {
         Self {
             vertices: Vec::new(),
@@ -135,56 +231,83 @@ impl RawSection {
                 corners[i][0], corners[i][1], corners[i][2], dir as u32, aos[i], tile,
             ));
         }
-        let bucket = &mut self.buckets[pass * 6 + dir];
+        let bucket = &mut self.buckets[pass];
         if flip_diagonal {
             bucket.extend_from_slice(&[base + 1, base + 2, base + 3, base + 1, base + 3, base]);
         } else {
             bucket.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
     }
+
+    fn finish(self) -> ChunkMesh {
+        let mut indices = Vec::new();
+        let mut ranges = [IndexRange::default(); PASS_COUNT];
+        for pass in 0..PASS_COUNT {
+            let first = indices.len() as u32;
+            indices.extend_from_slice(&self.buckets[pass]);
+            ranges[pass] = IndexRange {
+                first,
+                count: self.buckets[pass].len() as u32,
+            };
+        }
+        ChunkMesh {
+            vertices: self.vertices,
+            indices,
+            ranges,
+            sections: Vec::new(),
+        }
+    }
 }
 
-/// Returns `(any_opaque, any_air_like, any_non_air)` for one section.
-/// `any_non_air` keeps cutout-only sections (e.g. a leaf canopy above the
-/// highest log block) from being skipped by the full-detail mesher.
-fn section_bounds_solid(chunk: &Chunk, sy: usize) -> (bool, bool, bool) {
+/// Keeps cutout-only sections (e.g. a leaf canopy above the highest log block)
+/// from being skipped by the full-detail mesher.
+fn section_has_non_air(chunk: &Chunk, sy: usize) -> bool {
     let y0 = sy * SECTION_SIZE;
-    let mut any_air_like = false;
-    let mut any_opaque = false;
-    let mut any_non_air = false;
     for z in 0..CHUNK_SIZE {
         for x in 0..CHUNK_SIZE {
             for ly in 0..SECTION_SIZE {
-                let b = chunk.blocks[index(x, y0 + ly, z)];
-                if b != BlockType::Air {
-                    any_non_air = true;
-                }
-                if is_opaque(b) {
-                    any_opaque = true;
-                } else {
-                    any_air_like = true;
-                }
-                if any_air_like && any_opaque && any_non_air {
-                    return (true, true, true);
+                if chunk.blocks[index(x, y0 + ly, z)] != BlockType::Air {
+                    return true;
                 }
             }
         }
     }
-    (any_opaque, any_air_like, any_non_air)
+    false
 }
 
 /// 6x6 air face-connectivity mask for a 16x16x16 section. Leaves/fluids are
 /// treated as air-like so cutout foliage never hides a valid cave sight line.
 fn section_connectivity(chunk: &Chunk, sy: usize) -> u64 {
-    let (any_opaque, any_air_like, _) = section_bounds_solid(chunk, sy);
+    let y0 = sy * SECTION_SIZE;
+    let mut any_air_like = false;
+    let mut any_opaque = false;
+    for z in 0..CHUNK_SIZE {
+        for x in 0..CHUNK_SIZE {
+            for ly in 0..SECTION_SIZE {
+                if is_opaque(chunk.blocks[index(x, y0 + ly, z)]) {
+                    any_opaque = true;
+                } else {
+                    any_air_like = true;
+                }
+                if any_air_like && any_opaque {
+                    break;
+                }
+            }
+            if any_air_like && any_opaque {
+                break;
+            }
+        }
+        if any_air_like && any_opaque {
+            break;
+        }
+    }
     if !any_air_like {
         return 0;
     }
     if !any_opaque {
-        return ALL_FACE_BITS;
+        return crate::chunk::ALL_FACE_BITS;
     }
     const N: usize = SECTION_SIZE * SECTION_SIZE * SECTION_SIZE;
-    let y0 = sy * SECTION_SIZE;
     let air_like = |lx: usize, ly: usize, lz: usize| -> bool {
         !is_opaque(chunk.blocks[index(lx, y0 + ly, lz)])
     };
@@ -244,57 +367,16 @@ fn section_connectivity(chunk: &Chunk, sy: usize) -> u64 {
     result
 }
 
-fn finalize_mesh(chunk: &Chunk, mut raws: Vec<RawSection>, compute_connectivity: bool) -> ChunkMesh {
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    let mut sections = Vec::with_capacity(SECTION_COUNT);
-    for sy in 0..SECTION_COUNT {
-        let raw = &mut raws[sy];
-        let vertex_base = vertices.len() as u32;
-        let mut ranges = [[IndexRange::default(); 6]; PASS_COUNT];
-        let mut has_geometry = false;
-        for pass in 0..PASS_COUNT {
-            for dir in 0..6 {
-                let bucket = &mut raw.buckets[pass * 6 + dir];
-                let first = indices.len() as u32;
-                for &i in bucket.iter() {
-                    indices.push(i + vertex_base);
-                }
-                let count = bucket.len() as u32;
-                if count != 0 {
-                    has_geometry = true;
-                }
-                ranges[pass][dir] = IndexRange { first, count };
-                bucket.clear();
-            }
-        }
-        vertices.extend(raw.vertices.drain(..));
-        let connectivity = if compute_connectivity {
-            section_connectivity(chunk, sy)
-        } else {
-            0
-        };
-        sections.push(SectionMesh {
-            ranges,
-            connectivity,
-            has_geometry,
-        });
-    }
-    ChunkMesh { vertices, indices, sections }
-}
-
 pub fn generate_full_mesh(chunk: &Chunk, neighbors: &Neighbors) -> ChunkMesh {
     let halo = Halo::new(chunk, neighbors);
-    let mut raws: Vec<RawSection> = (0..SECTION_COUNT).map(|_| RawSection::new()).collect();
+    let mut builder = FullMeshBuilder::new();
     let mut mask = [0u32; SECTION_SIZE * SECTION_SIZE];
 
     for sy in 0..SECTION_COUNT {
         let section_y = sy * SECTION_SIZE;
-        let (_, _, any_non_air) = section_bounds_solid(chunk, sy);
-        if !any_non_air {
+        if !section_has_non_air(chunk, sy) {
             continue;
         }
-        let raw = &mut raws[sy];
         for dir in 0..6 {
             for slice in 0..SECTION_SIZE {
                 mask.fill(0u32);
@@ -360,7 +442,7 @@ pub fn generate_full_mesh(chunk: &Chunk, neighbors: &Neighbors) -> ChunkMesh {
                         let (x, y, z) = (x as u32, y as u32, z as u32);
                         let w = width as u32;
                         let h = height as u32;
-                        let corners = match dir {
+                        let mut corners = match dir {
                             0 => [[x + 1, y, z], [x + 1, y + h, z], [x + 1, y + h, z + w], [x + 1, y, z + w]],
                             1 => [[x, y, z + w], [x, y + h, z + w], [x, y + h, z], [x, y, z]],
                             2 => [[x, y + 1, z], [x, y + 1, z + h], [x + w, y + 1, z + h], [x + w, y + 1, z]],
@@ -368,8 +450,12 @@ pub fn generate_full_mesh(chunk: &Chunk, neighbors: &Neighbors) -> ChunkMesh {
                             4 => [[x, y, z + 1], [x + w, y, z + 1], [x + w, y + h, z + 1], [x, y + h, z + 1]],
                             _ => [[x + w, y, z], [x, y, z], [x, y + h, z], [x + w, y + h, z]],
                         };
+                        let section_y = section_y as u32;
+                        for corner in &mut corners {
+                            corner[1] += section_y;
+                        }
                         let flip = aos[0] + aos[2] > aos[1] + aos[3];
-                        raw.emit_quad(dir, pass, corners, aos, tile, flip);
+                        builder.emit_quad(sy, dir, pass, corners, aos, tile, flip);
                         u0 += width;
                     }
                     v0 += 1;
@@ -378,13 +464,13 @@ pub fn generate_full_mesh(chunk: &Chunk, neighbors: &Neighbors) -> ChunkMesh {
         }
     }
 
-    finalize_mesh(chunk, raws, true)
+    builder.finish(chunk)
 }
 
 pub fn generate_lod_mesh(chunk: &Chunk, stride: usize, neighbors: &Neighbors) -> ChunkMesh {
     let stride = stride.max(2);
     let cells = (CHUNK_SIZE + stride - 1) / stride;
-    let mut raws: Vec<RawSection> = (0..SECTION_COUNT).map(|_| RawSection::new()).collect();
+    let mut builder = LodMeshBuilder::new();
     let skirt_depth = (stride * 4) as i32;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -467,15 +553,13 @@ pub fn generate_lod_mesh(chunk: &Chunk, stride: usize, neighbors: &Neighbors) ->
                 for dx in 0..w { top_mask[(cx0 + dx) + cells * (cz0 + dz)] = 0; }
             }
             let key = cell - 1;
-            let top_y = (key & 1023) as i32;
+            let top_y = (key & 1023) as u32;
             let tile = (key >> 15) & 63;
-            let sy = ((top_y - 1).div_euclid(SECTION_SIZE as i32)).clamp(0, SECTION_COUNT as i32 - 1) as usize;
-            let ly = (top_y - sy as i32 * SECTION_SIZE as i32) as u32;
             let x0 = (cx0 * stride) as u32;
             let x1 = ((cx0 + w) * stride).min(CHUNK_SIZE) as u32;
             let z0 = (cz0 * stride) as u32;
             let z1 = ((cz0 + h) * stride).min(CHUNK_SIZE) as u32;
-            raws[sy].emit_quad(2, 0, [[x0, ly, z0], [x0, ly, z1], [x1, ly, z1], [x1, ly, z0]], [3; 4], tile, false);
+            builder.emit_quad(2, 0, [[x0, top_y, z0], [x0, top_y, z1], [x1, top_y, z1], [x1, top_y, z0]], [3; 4], tile, false);
             cx0 += w;
         }
         cz0 += 1;
@@ -502,26 +586,17 @@ pub fn generate_lod_mesh(chunk: &Chunk, stride: usize, neighbors: &Neighbors) ->
         Some((base, h, Chunk::tile_for(cell.block, DIRS[dir])))
     };
 
-    let emit_wall = |raws: &mut Vec<RawSection>, dir: usize, plane: i32, a0: i32, a1: i32, base: i32, top: i32, tile: u32| {
+    let emit_wall = |builder: &mut LodMeshBuilder, dir: usize, plane: i32, a0: i32, a1: i32, base: i32, top: i32, tile: u32| {
         if top <= base || a1 <= a0 { return; }
-        let first_sy = base.div_euclid(SECTION_SIZE as i32);
-        let last_sy = (top - 1).div_euclid(SECTION_SIZE as i32);
-        for sy in first_sy..=last_sy {
-            let s0 = sy * SECTION_SIZE as i32;
-            let s1 = s0 + SECTION_SIZE as i32;
-            let yb = base.max(s0) - s0;
-            let yt = top.min(s1) - s0;
-            if yt <= yb || sy < 0 || sy >= SECTION_COUNT as i32 { continue; }
-            let (yb, yt, plane) = (yb as u32, yt as u32, plane as u32);
-            let (a0, a1) = (a0 as u32, a1 as u32);
-            let corners = match dir {
-                0 => [[plane, yb, a0], [plane, yt, a0], [plane, yt, a1], [plane, yb, a1]],
-                1 => [[plane, yb, a1], [plane, yt, a1], [plane, yt, a0], [plane, yb, a0]],
-                4 => [[a0, yb, plane], [a1, yb, plane], [a1, yt, plane], [a0, yt, plane]],
-                _ => [[a1, yb, plane], [a0, yb, plane], [a0, yt, plane], [a1, yt, plane]],
-            };
-            raws[sy as usize].emit_quad(dir, 0, corners, [3; 4], tile, false);
-        }
+        let (base, top, plane) = (base as u32, top as u32, plane as u32);
+        let (a0, a1) = (a0 as u32, a1 as u32);
+        let corners = match dir {
+            0 => [[plane, base, a0], [plane, top, a0], [plane, top, a1], [plane, base, a1]],
+            1 => [[plane, base, a1], [plane, top, a1], [plane, top, a0], [plane, base, a0]],
+            4 => [[a0, base, plane], [a1, base, plane], [a1, top, plane], [a0, top, plane]],
+            _ => [[a1, base, plane], [a0, base, plane], [a0, top, plane], [a1, top, plane]],
+        };
+        builder.emit_quad(dir, 0, corners, [3; 4], tile, false);
     };
 
     // ±X walls: merge contiguous coarse cells along Z.
@@ -537,7 +612,7 @@ pub fn generate_lod_mesh(chunk: &Chunk, stride: usize, neighbors: &Neighbors) ->
                 let plane = if dir == 0 { cx * stride } else { ((cx + 1) * stride).min(CHUNK_SIZE) } as i32;
                 // `wall_desc` uses dir 0/1 for the -X/+X side query while the
                 // emit pattern expects the outward face direction, so swap them.
-                emit_wall(&mut raws, dir ^ 1, plane, z0, z1, desc.0, desc.1, desc.2);
+                emit_wall(&mut builder, dir ^ 1, plane, z0, z1, desc.0, desc.1, desc.2);
                 cz += 1;
             }
         }
@@ -554,10 +629,10 @@ pub fn generate_lod_mesh(chunk: &Chunk, stride: usize, neighbors: &Neighbors) ->
                 let x1 = ((cx + 1) * stride).min(CHUNK_SIZE) as i32;
                 let plane = if dir == 4 { cz * stride } else { ((cz + 1) * stride).min(CHUNK_SIZE) } as i32;
                 // Same side/outward-direction swap as the ±X walls.
-                emit_wall(&mut raws, dir ^ 1, plane, x0, x1, desc.0, desc.1, desc.2);
+                emit_wall(&mut builder, dir ^ 1, plane, x0, x1, desc.0, desc.1, desc.2);
                 cx += 1;
             }
         }
     }
-    finalize_mesh(chunk, raws, true)
+    builder.finish()
 }

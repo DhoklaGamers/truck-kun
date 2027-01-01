@@ -25,7 +25,10 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
-use chunk::{BlockType, Chunk, IndexRange, MyVertex, NeighborChunks, PackedVertex, SectionMesh, CHUNK_SIZE, SECTION_SIZE};
+use chunk::{
+    BlockType, Chunk, IndexRange, MyVertex, NeighborChunks, PackedVertex, SectionMesh,
+    ALL_FACE_BITS, CHUNK_SIZE, SECTION_COUNT, SECTION_SIZE,
+};
 use player::Player;
 use renderer::{create_framebuffers, create_ui_pipeline, create_sky_pipeline, create_world_blended_pipeline, create_world_pipeline, fs, vs};
 use gui::{build_menu_mesh, MenuAction, PauseMenu, Settings};
@@ -40,8 +43,11 @@ use vulkano::{
     buffer::{Buffer, BufferCreateInfo, BufferUsage, Subbuffer},
     command_buffer::{
         allocator::{StandardCommandBufferAllocator, StandardCommandBufferAllocatorCreateInfo},
-        AutoCommandBufferBuilder, CommandBufferInheritanceInfo, CommandBufferUsage, RenderPassBeginInfo, SecondaryAutoCommandBuffer, SubpassBeginInfo, SubpassContents,
+        AutoCommandBufferBuilder, CommandBufferInheritanceInfo, CommandBufferUsage,
+        RenderPassBeginInfo, SecondaryAutoCommandBuffer, SubpassBeginInfo, SubpassContents,
+        SubpassEndInfo,
     },
+    descriptor_set::PersistentDescriptorSet,
     device::{
         physical::PhysicalDeviceType, Device, DeviceCreateInfo, DeviceExtensions, QueueCreateInfo, QueueFlags,
     },
@@ -49,8 +55,7 @@ use vulkano::{
     image::ImageUsage,
     instance::{Instance, InstanceCreateFlags, InstanceCreateInfo},
     memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator},
-    descriptor_set::PersistentDescriptorSet,
-    pipeline::{GraphicsPipeline, Pipeline, PipelineBindPoint},
+    pipeline::{graphics::viewport::Viewport, GraphicsPipeline, Pipeline, PipelineBindPoint},
     render_pass::Subpass,
     swapchain::{PresentMode, Surface, Swapchain, SwapchainCreateInfo, SwapchainPresentInfo},
     sync::GpuFuture,
@@ -66,8 +71,9 @@ use winit::{
 struct ChunkRenderData {
     vbuf: Subbuffer<[PackedVertex]>,
     ibuf: Subbuffer<[u32]>,
-    /// One entry per 16x16x16 vertical section (32 total), including empty-air
-    /// sections whose connectivity still matters to the cave visibility graph.
+    /// Whole-chunk index range per render pass (opaque / cutout / blended).
+    ranges: [IndexRange; 3],
+    /// Per-section metadata for full-detail chunks. Empty for LOD meshes.
     sections: Vec<SectionMesh>,
     max_height: f32,
     lod_stride: usize,
@@ -236,6 +242,7 @@ struct ChunkJobResult {
     chunk: Option<Arc<Chunk>>,
     vertices: Vec<PackedVertex>,
     indices: Vec<u32>,
+    ranges: [IndexRange; 3],
     sections: Vec<SectionMesh>,
     mesh_ms: f32,
     lod_stride: usize,
@@ -269,6 +276,26 @@ fn neighbor_snapshot_matches(now: &NeighborChunks, mask: u16, revisions: [u32; 9
     true
 }
 
+/// Missing metadata (LOD chunks or chunks still uploading) is treated as fully
+/// open by the cave snapshot, so only effective connectivity changes need to
+/// invalidate the cached cave flood fill.
+#[inline]
+fn section_connectivity_at(sections: &[SectionMesh], sy: usize) -> u64 {
+    if sections.len() == SECTION_COUNT {
+        sections[sy].connectivity
+    } else {
+        ALL_FACE_BITS
+    }
+}
+
+#[inline]
+fn cave_connectivity_changed(old: &[SectionMesh], new: &[SectionMesh]) -> bool {
+    if old.len() != SECTION_COUNT && new.len() != SECTION_COUNT {
+        return false;
+    }
+    (0..SECTION_COUNT).any(|sy| section_connectivity_at(old, sy) != section_connectivity_at(new, sy))
+}
+
 fn spawn_load_job(
     pool: &rayon::ThreadPool,
     tx: &mpsc::Sender<ChunkJobResult>,
@@ -293,6 +320,7 @@ fn spawn_load_job(
             chunk: Some(chunk),
             vertices: mesh.vertices,
             indices: mesh.indices,
+            ranges: mesh.ranges,
             sections: mesh.sections,
             mesh_ms,
             lod_stride,
@@ -327,6 +355,7 @@ fn spawn_remesh_job(
             chunk: None,
             vertices: mesh.vertices,
             indices: mesh.indices,
+            ranges: mesh.ranges,
             sections: mesh.sections,
             mesh_ms,
             lod_stride,
@@ -365,6 +394,7 @@ fn rebuild_chunk_mesh(
     if let Some(existing) = chunk_buffers.get_mut(&pos) {
         existing.vbuf = vbuf;
         existing.ibuf = ibuf;
+        existing.ranges = mesh.ranges;
         existing.sections = mesh.sections;
         existing.max_height = max_height;
         existing.lod_stride = lod_stride;
@@ -376,6 +406,7 @@ fn rebuild_chunk_mesh(
             ChunkRenderData {
                 vbuf,
                 ibuf,
+                ranges: mesh.ranges,
                 sections: mesh.sections,
                 max_height,
                 lod_stride,
@@ -386,45 +417,118 @@ fn rebuild_chunk_mesh(
     }
 }
 
-/// One 16x16x16 section's culled draw submission. Index ranges point into the
-/// owning chunk buffer; `mask` holds the face directions that survived the
-/// section-level back-face test.
-#[derive(Clone)]
-struct SectionDraw {
+/// One visible chunk. Chunk buffers are referenced once; section/face masks
+/// decide which compact index ranges are submitted during pass recording.
+struct VisibleChunk {
+    key: (i32, i32),
     vbuf: Subbuffer<[PackedVertex]>,
     ibuf: Subbuffer<[u32]>,
     origin: [f32; 3],
     distance_sq: f32,
     visibility: f32,
-    mask: u8,
-    ranges: [[IndexRange; 6]; 3],
+    ranges: [IndexRange; 3],
+    section_cull: bool,
+    face_buckets: bool,
+    section_masks: [u32; 3],
+    face_masks: [u8; SECTION_COUNT],
+    vertices: usize,
+    lod_slot: usize,
 }
 
 #[derive(Default)]
 struct PassDraws {
-    opaque: Vec<SectionDraw>,
-    cutout: Vec<SectionDraw>,
-    blended: Vec<SectionDraw>,
-    chunks: HashSet<(i32, i32)>,
-    sections: usize,
+    opaque: Vec<usize>,
+    cutout: Vec<usize>,
+    blended: Vec<usize>,
     vertices: usize,
     lod: [usize; 3],
 }
 
-/// Records one render pass (opaque / cutout / blended) as secondary command
-/// buffers spread across the render thread pool. Adjacent face buckets are
-/// contiguous in each section's index ranges, so runs of surviving directions
-/// collapse into single indexed draws.
+/// Emits compact index ranges for one visible chunk pass, merging adjacent
+/// surviving section/face ranges into as few indexed draws as possible.
+fn visit_visible_ranges<F: FnMut(IndexRange)>(
+    item: &VisibleChunk,
+    data: &ChunkRenderData,
+    pass: usize,
+    emit: &mut F,
+) {
+    if !item.section_cull || data.sections.len() != SECTION_COUNT {
+        let range = item.ranges[pass];
+        if range.count != 0 {
+            emit(range);
+        }
+        return;
+    }
+
+    let mut section_bits = item.section_masks[pass];
+    if item.face_buckets {
+        // Face buckets are laid out in pass -> section -> direction order, so
+        // consecutive surviving buckets (including across section boundaries)
+        // can be coalesced into one indexed draw.
+        let mut run: Option<IndexRange> = None;
+        while section_bits != 0 {
+            let sy = section_bits.trailing_zeros() as usize;
+            section_bits &= section_bits - 1;
+            let face_mask = item.face_masks[sy];
+            for (dir, range) in data.sections[sy].ranges[pass].into_iter().enumerate() {
+                if face_mask & (1 << dir) != 0 && range.count != 0 {
+                    if let Some(current) = run.as_mut() {
+                        if current.first + current.count == range.first {
+                            current.count += range.count;
+                            continue;
+                        }
+                        let previous = run.replace(range).unwrap();
+                        emit(previous);
+                    } else {
+                        run = Some(range);
+                    }
+                }
+            }
+        }
+        if let Some(current) = run {
+            emit(current);
+        }
+    } else {
+        let mut run: Option<IndexRange> = None;
+        while section_bits != 0 {
+            let sy = section_bits.trailing_zeros() as usize;
+            section_bits &= section_bits - 1;
+            let range = data.sections[sy].full_ranges[pass];
+            if range.count == 0 {
+                continue;
+            }
+            if let Some(current) = run.as_mut() {
+                if current.first + current.count == range.first {
+                    current.count += range.count;
+                    continue;
+                }
+                let previous = run.replace(range).unwrap();
+                emit(previous);
+            } else {
+                run = Some(range);
+            }
+        }
+        if let Some(current) = run {
+            emit(current);
+        }
+    }
+}
+
+/// Records one world pass as a bounded set of secondary command buffers spread
+/// across the render worker pool. Batches preserve the sorted draw order.
 #[allow(clippy::too_many_arguments)]
-fn record_section_pass(
+fn record_world_pass_parallel(
     pool: &rayon::ThreadPool,
-    items: &[SectionDraw],
+    items: &[usize],
+    visible_chunks: &[VisibleChunk],
+    chunk_buffers: &HashMap<(i32, i32), ChunkRenderData>,
+    pass: usize,
     pipeline: &Arc<GraphicsPipeline>,
     atlas_set: &Arc<PersistentDescriptorSet>,
     command_allocator: &Arc<StandardCommandBufferAllocator>,
     queue_family: u32,
     inheritance: CommandBufferInheritanceInfo,
-    viewport: &vulkano::pipeline::graphics::viewport::Viewport,
+    viewport: &Viewport,
     mvp: [[f32; 4]; 4],
     sun_dir: [f32; 3],
     eye: glam::Vec3,
@@ -466,7 +570,8 @@ fn record_section_pass(
                     )
                     .unwrap();
 
-                for item in batch {
+                for &item_index in batch {
+                    let item = &visible_chunks[item_index];
                     secondary
                         .push_constants(
                             pipeline.layout().clone(),
@@ -488,30 +593,12 @@ fn record_section_pass(
                         .unwrap()
                         .bind_index_buffer(item.ibuf.clone())
                         .unwrap();
-
-                    for pass in 0..3usize {
-                        let mut dir = 0usize;
-                        while dir < 6 {
-                            let r = &item.ranges[pass][dir];
-                            if item.mask & (1 << dir) == 0 || r.count == 0 {
-                                dir += 1;
-                                continue;
-                            }
-                            let start = r.first;
-                            let mut end = start + r.count;
-                            let mut next = dir + 1;
-                            while next < 6
-                                && item.mask & (1 << next) != 0
-                                && item.ranges[pass][next].count > 0
-                                && item.ranges[pass][next].first == end
-                            {
-                                end += item.ranges[pass][next].count;
-                                next += 1;
-                            }
-                            secondary.draw_indexed(end - start, 1, start, 0, 0).unwrap();
-                            dir = next;
-                        }
-                    }
+                    let data = &chunk_buffers[&item.key];
+                    visit_visible_ranges(item, data, pass, &mut |range| {
+                        secondary
+                            .draw_indexed(range.count, 1, range.first, 0, 0)
+                            .unwrap();
+                    });
                 }
 
                 secondary.build().unwrap()
@@ -707,15 +794,27 @@ fn main() {
 
     let swapchain_image_count = images.len();
 
-    let render_pass = vulkano::single_pass_renderpass!(
+    // Subpass split keeps the ordered opaque/cutout -> sky -> blended -> UI
+    // sequence while allowing the three world passes to be recorded in
+    // secondary command buffers and keeping sky/UI inline in the primary.
+    let render_pass = vulkano::ordered_passes_renderpass!(
         device.clone(),
         attachments: {
             color: { format: swapchain.image_format(), samples: 1, load_op: Clear, store_op: Store },
             depth_stencil: { format: Format::D16_UNORM, samples: 1, load_op: Clear, store_op: DontCare },
         },
-        pass: { color: [color], depth_stencil: {depth_stencil} },
+        passes: [
+            { color: [color], depth_stencil: {depth_stencil}, input: [] },
+            { color: [color], depth_stencil: {depth_stencil}, input: [] },
+            { color: [color], depth_stencil: {depth_stencil}, input: [] },
+            { color: [color], depth_stencil: {depth_stencil}, input: [] },
+        ],
     )
     .unwrap();
+    let world_subpass = Subpass::from(render_pass.clone(), 0).unwrap();
+    let sky_subpass = Subpass::from(render_pass.clone(), 1).unwrap();
+    let blended_subpass = Subpass::from(render_pass.clone(), 2).unwrap();
+    let ui_subpass = Subpass::from(render_pass.clone(), 3).unwrap();
 
     let memory_allocator = Arc::new(StandardMemoryAllocator::new_default(device.clone()));
 
@@ -787,24 +886,19 @@ fn main() {
     let (sky_vbuf, sky_ibuf) = create_ui_geometry_buffers(memory_allocator.clone(), sky_verts, sky_indices);
     let sky_vs = sky::vs::load(device.clone()).unwrap();
     let sky_fs = sky::fs::load(device.clone()).unwrap();
-    let mut sky_pipeline = create_sky_pipeline(device.clone(), sky_vs.clone(), sky_fs.clone(), Subpass::from(render_pass.clone(), 0).unwrap(), viewport.clone());
+    let mut sky_pipeline = create_sky_pipeline(device.clone(), sky_vs.clone(), sky_fs.clone(), sky_subpass.clone(), viewport.clone());
 
     let mut chunk_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(settings.chunk_build_threads)
         .build()
         .expect("failed to build chunk-generation thread pool");
 
-    // Vulkan command buffers are not recorded concurrently into a single buffer.
-    // Instead, record several secondary command buffers in parallel and execute them
-    // from one primary buffer. This moves the CPU-side draw-command recording work
-    // across all available CPU cores while the GPU remains responsible for the actual
-    // rasterization/vertex/fragment parallelism.
+    // Render-thread pool is used by parallel ray-visibility occlusion tests.
     let mut render_threads = settings.render_threads;
     let mut render_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(render_threads)
         .build()
-        .expect("failed to build render recording thread pool");
-    let render_subpass = Subpass::from(render_pass.clone(), 0).unwrap();
+        .expect("failed to build render worker pool");
 
     let mut chunk_buffers: HashMap<(i32, i32), ChunkRenderData> = HashMap::new();
     let (tx, rx) = mpsc::channel::<ChunkJobResult>();
@@ -820,11 +914,10 @@ fn main() {
     let world_vs = renderer::world_vs::load(device.clone()).unwrap();
     let world_fs = renderer::world_fs::load(device.clone()).unwrap();
     let world_cutout_fs = renderer::world_cutout_fs::load(device.clone()).unwrap();
-    let world_subpass = Subpass::from(render_pass.clone(), 0).unwrap();
     let mut opaque_pipeline = create_world_pipeline(device.clone(), world_vs.clone(), world_fs.clone(), world_subpass.clone(), viewport.clone());
     let mut cutout_pipeline = create_world_pipeline(device.clone(), world_vs.clone(), world_cutout_fs.clone(), world_subpass.clone(), viewport.clone());
-    let mut blended_pipeline = create_world_blended_pipeline(device.clone(), world_vs.clone(), world_fs.clone(), world_subpass.clone(), viewport.clone());
-    let mut ui_pipeline = create_ui_pipeline(device.clone(), vs.clone(), fs.clone(), Subpass::from(render_pass.clone(), 0).unwrap(), viewport.clone());
+    let mut blended_pipeline = create_world_blended_pipeline(device.clone(), world_vs.clone(), world_fs.clone(), blended_subpass.clone(), viewport.clone());
+    let mut ui_pipeline = create_ui_pipeline(device.clone(), vs.clone(), fs.clone(), ui_subpass.clone(), viewport.clone());
 
     let command_buffer_allocator = Arc::new(StandardCommandBufferAllocator::new(
         device.clone(),
@@ -867,7 +960,6 @@ fn main() {
     let mut frame_times: VecDeque<f32> = VecDeque::with_capacity(120);
     let mut title_update_timer = Instant::now();
     let mut last_visible_chunks = 0usize;
-    let mut last_visible_sections = 0usize;
     let mut last_visible_vertices = 0usize;
     let mut last_render_cpu_ms = 0.0f32;
     let mut last_chunk_build_ms = 0.0f32;
@@ -875,17 +967,43 @@ fn main() {
     // Completed CPU meshes wait here until the per-frame upload budget allows
     // them to be copied into GPU buffers (closest chunks first).
     let mut pending_uploads: Vec<ChunkJobResult> = Vec::new();
-    // Section connectivity graph result, cached until camera section or mesh
-    // topology revision changes.
-    let mut cave_cache_key: Option<((i32, i32, u8), i32, u64)> = None;
-    let mut cave_cache_visible: Option<culling::SectionVisibility> = None;
-    let mut cull_revision: u64 = 0;
     // Ray visibility is cached across frames while the camera/world barely
     // changes. This removes its per-frame CPU cost during normal movement and
     // turns it into a strict win over frustum-only culling.
     let mut ray_cache_key: Option<RayCacheKey> = None;
     let mut ray_cache_visible: Option<HashSet<(i32, i32)>> = None;
     let mut world_ray_revision: u64 = 0;
+
+    // Cave/section visibility is rebuilt on a render worker from a compact
+    // connectivity snapshot, never in the frame's hot path. A result is only
+    // applied while its camera section and connectivity revision are current;
+    // otherwise section cave culling is conservatively skipped.
+    struct CaveBuildResult {
+        revision: u64,
+        camera_section: culling::SectionKey,
+        render_distance: i32,
+        visibility: Option<culling::SectionVisibility>,
+    }
+    struct CachedCaveVisibility {
+        revision: u64,
+        camera_section: culling::SectionKey,
+        render_distance: i32,
+        visibility: Option<culling::SectionVisibility>,
+    }
+    impl CachedCaveVisibility {
+        #[inline]
+        fn matches(&self, revision: u64, camera_section: culling::SectionKey, render_distance: i32) -> bool {
+            self.revision == revision
+                && self.camera_section == camera_section
+                && self.render_distance == render_distance
+        }
+    }
+    let (cave_tx, cave_rx) = mpsc::channel::<CaveBuildResult>();
+    let mut cave_revision: u64 = 0;
+    let mut cave_job_in_flight = false;
+    let mut cave_result: Option<CachedCaveVisibility> = None;
+    let mut cull_keys: Vec<(i32, i32)> = Vec::new();
+    let mut visible_chunks: Vec<VisibleChunk> = Vec::new();
 
     set_mouse_grab(&window, cursor_captured);
 
@@ -1058,9 +1176,9 @@ fn main() {
                     let fps_1_percent = 1.0 / sorted_times[(sorted_times.len() as f32 * 0.99).floor() as usize];
 
                     window.set_title(&format!(
-                        "Voxel Engine V6.6 | Mode {} | Time {} | {:.1} FPS | 1% {:.1} | Chunks {}/{} | Sects {} | Verts {} | LOD F/L2/L4 {}/{}/{} | Cull {} | Limit {} | UploadQ {} | CPU Render {:.2}ms | Mesh {:.2}ms | Build {}T | Render {}T | Dist {} | LODStart {} | FOV {:.0}",
+                        "Voxel Engine V6.6 | Mode {} | Time {} | {:.1} FPS | 1% {:.1} | Chunks {}/{} | Verts {} | LOD F/L2/L4 {}/{}/{} | Cull {} | Limit {} | UploadQ {} | CPU Render {:.2}ms | Mesh {:.2}ms | Build {}T | Render {}T | Dist {} | LODStart {} | FOV {:.0}",
                         game_mode.label(), sky.clock_text(),
-                        avg_fps, fps_1_percent, last_visible_chunks, chunk_buffers.len(), last_visible_sections,
+                        avg_fps, fps_1_percent, last_visible_chunks, chunk_buffers.len(),
                         last_visible_vertices, last_lod_visible_counts.0, last_lod_visible_counts.1, last_lod_visible_counts.2,
                         settings.culling.label(), settings.fps_limit_text(), pending_uploads.len(),
                         last_render_cpu_ms, last_chunk_build_ms,
@@ -1129,7 +1247,7 @@ fn main() {
                             // will be rejected; any queued neighbour remesh picks up
                             // the new block data when it runs.
                             world_ray_revision = world_ray_revision.wrapping_add(1);
-                            cull_revision = cull_revision.wrapping_add(1);
+                            cave_revision = cave_revision.wrapping_add(1);
                         }
                     }
                 }
@@ -1163,7 +1281,6 @@ fn main() {
                         );
                         world.chunks.insert(pos, chunk);
                         world_ray_revision = world_ray_revision.wrapping_add(1);
-                        cull_revision = cull_revision.wrapping_add(1);
                         if !snapshot_ok {
                             pending_remesh.insert(pos);
                         }
@@ -1228,6 +1345,17 @@ fn main() {
                             result.neighbor_revisions,
                         );
 
+                        let cave_changed = {
+                            let old_sections = chunk_buffers
+                                .get(&pos)
+                                .map_or(&[] as &[SectionMesh], |data| data.sections.as_slice());
+                            let new_sections = if result.vertices.is_empty() {
+                                &[] as &[SectionMesh]
+                            } else {
+                                result.sections.as_slice()
+                            };
+                            cave_connectivity_changed(old_sections, new_sections)
+                        };
                         if result.vertices.is_empty() {
                             chunk_buffers.remove(&pos);
                         } else {
@@ -1236,11 +1364,13 @@ fn main() {
                                 result.vertices,
                                 result.indices,
                             );
+                            let sections = result.sections;
                             let chunk_max_height = world_chunk.height_map.iter().copied().max().unwrap_or(0) as f32;
                             if let Some(existing) = chunk_buffers.get_mut(&pos) {
                                 existing.vbuf = vbuf;
                                 existing.ibuf = ibuf;
-                                existing.sections = result.sections;
+                                existing.ranges = result.ranges;
+                                existing.sections = sections;
                                 existing.max_height = chunk_max_height;
                                 existing.lod_stride = result.lod_stride;
                                 existing.is_removing = false;
@@ -1249,7 +1379,8 @@ fn main() {
                                 chunk_buffers.insert(pos, ChunkRenderData {
                                     vbuf,
                                     ibuf,
-                                    sections: result.sections,
+                                    ranges: result.ranges,
+                                    sections,
                                     max_height: chunk_max_height,
                                     lod_stride: result.lod_stride,
                                     visibility: 0.0,
@@ -1257,10 +1388,9 @@ fn main() {
                                 });
                             }
                         }
-                        // Section connectivity may have changed (or a chunk mesh
-                        // disappeared), so invalidate the cave flood-fill cache.
-                        cull_revision = cull_revision.wrapping_add(1);
-
+                        if cave_changed {
+                            cave_revision = cave_revision.wrapping_add(1);
+                        }
                         // A newly loaded chunk changes the border/AO halo of its
                         // neighbours, so rebuild them once. Remeshes already
                         // incorporate the current neighbours and must not re-dirty
@@ -1431,11 +1561,16 @@ fn main() {
                     }
 
                     for pos in finished_unloads {
+                        let cave_changed = chunk_buffers
+                            .get(&pos)
+                            .map_or(false, |data| cave_connectivity_changed(&data.sections, &[]));
                         chunk_buffers.remove(&pos);
                         world.chunks.remove(&pos);
                         pending_uploads.retain(|r| r.pos != pos);
                         world_ray_revision = world_ray_revision.wrapping_add(1);
-                        cull_revision = cull_revision.wrapping_add(1);
+                        if cave_changed {
+                            cave_revision = cave_revision.wrapping_add(1);
+                        }
                         // Border culling in adjacent chunks depended on this chunk.
                         for dz in -1..=1 {
                             for dx in -1..=1 {
@@ -1488,9 +1623,9 @@ fn main() {
                     viewport.extent = image_extent.map(|x| x as f32);
                     opaque_pipeline = create_world_pipeline(device.clone(), world_vs.clone(), world_fs.clone(), world_subpass.clone(), viewport.clone());
                     cutout_pipeline = create_world_pipeline(device.clone(), world_vs.clone(), world_cutout_fs.clone(), world_subpass.clone(), viewport.clone());
-                    blended_pipeline = create_world_blended_pipeline(device.clone(), world_vs.clone(), world_fs.clone(), world_subpass.clone(), viewport.clone());
-                    ui_pipeline = create_ui_pipeline(device.clone(), vs.clone(), fs.clone(), Subpass::from(render_pass.clone(), 0).unwrap(), viewport.clone());
-                    sky_pipeline = create_sky_pipeline(device.clone(), sky_vs.clone(), sky_fs.clone(), Subpass::from(render_pass.clone(), 0).unwrap(), viewport.clone());
+                    blended_pipeline = create_world_blended_pipeline(device.clone(), world_vs.clone(), world_fs.clone(), blended_subpass.clone(), viewport.clone());
+                    ui_pipeline = create_ui_pipeline(device.clone(), vs.clone(), fs.clone(), ui_subpass.clone(), viewport.clone());
+                    sky_pipeline = create_sky_pipeline(device.clone(), sky_vs.clone(), sky_fs.clone(), sky_subpass.clone(), viewport.clone());
                     recreate_swapchain = false;
                 }
 
@@ -1535,17 +1670,20 @@ fn main() {
                     .cross(cam_forward)
                     .normalize_or_zero();
 
-                // ---- SECTION-LEVEL CULLING + PARALLEL COMMAND RECORDING ----
-                // The world is meshed per 16x16x16 section. Culling runs at that
-                // granularity: frustum + fog + back-face-bucket tests reject
-                // sections and whole face directions before any draw is recorded,
-                // a u64 face-connectivity flood fill from the camera section hides
-                // unreachable enclosed geometry, and the cached ray grid keeps
-                // whole chunk columns out of the frame when occluded.
+                // ---- CHUNK / SECTION CULLING ----
+                // Whole-chunk AABB frustum/fog/ray rejection first, then optional
+                // section cave visibility, section frustum/fog, and face-bucket
+                // masks for full-detail chunks. Per-chunk work is distributed over
+                // the render worker pool; hardware backface culling remains final.
                 let render_cpu_start = Instant::now();
+                let culling_mode = settings.culling;
+                let use_section_culling = culling_mode.uses_section_culling();
+                let use_face_buckets = culling_mode.uses_face_buckets();
+                let use_section_frustum = culling_mode.uses_section_frustum();
+                let use_fog = culling_mode.uses_fog_aabb();
 
                 // ---- RAY-CAST CHUNK OCCLUSION (cached) ----
-                let ray_visible: Option<&HashSet<(i32, i32)>> = if settings.culling.uses_ray() {
+                let ray_visible: Option<&HashSet<(i32, i32)>> = if culling_mode.uses_occlusion() {
                     let key = RayCacheKey {
                         eye: [
                             (eye.x * 0.25).floor() as i32,
@@ -1582,166 +1720,266 @@ fn main() {
                     None
                 };
 
-                // ---- CAVE / ENCLOSED-SPACE SECTION VISIBILITY (u64 flood fill) ----
-                let eye_cell = [eye.x.floor() as i32, eye.y.floor() as i32, eye.z.floor() as i32];
-                let camera_in_opaque = blocks::is_opaque(world.get_block(eye_cell[0], eye_cell[1], eye_cell[2]));
+                // ---- CAVE / ENCLOSED-SPACE SECTION VISIBILITY (cached) ----
+                let eye_cell = [
+                    eye.x.floor() as i32,
+                    eye.y.floor() as i32,
+                    eye.z.floor() as i32,
+                ];
+                let camera_in_opaque = blocks::is_opaque(world.get_block(
+                    eye_cell[0],
+                    eye_cell[1],
+                    eye_cell[2],
+                ));
                 let camera_section: culling::SectionKey = (
                     eye_cell[0] >> 4,
                     eye_cell[2] >> 4,
                     (eye_cell[1].clamp(0, chunk::CHUNK_HEIGHT as i32 - 1) >> 4) as u8,
                 );
-                let cave_visible: Option<&culling::SectionVisibility> = if settings.culling.uses_cave() {
-                    let cache_key = (camera_section, settings.render_distance, cull_revision);
-                    if cave_cache_key != Some(cache_key) {
-                        let flood_margin = settings.render_distance.max(1) + 2;
-                        let flood_bounds = (
-                            camera_section.0 - flood_margin,
-                            camera_section.0 + flood_margin,
-                            camera_section.1 - flood_margin,
-                            camera_section.1 + flood_margin,
-                        );
-                        cave_cache_visible = culling::build_reachable_sections(
-                            camera_section,
-                            camera_in_opaque,
-                            flood_bounds,
-                            |cx, cz, sy| {
-                                // Unmeshed chunks are treated as fully open so
-                                // streaming never punches holes in the world.
-                                Some(match chunk_buffers.get(&(cx, cz)) {
-                                    None => mesher::ALL_FACE_BITS,
-                                    Some(data) => data
-                                        .sections
-                                        .get(sy as usize)
-                                        .map_or(mesher::ALL_FACE_BITS, |sec| sec.connectivity),
-                                })
-                            },
-                        );
-                        cave_cache_key = Some(cache_key);
+                let cave_render_distance = settings.render_distance.max(1);
+                while let Ok(result) = cave_rx.try_recv() {
+                    cave_job_in_flight = false;
+                    if result.revision == cave_revision
+                        && result.camera_section == camera_section
+                        && result.render_distance == cave_render_distance
+                    {
+                        cave_result = Some(CachedCaveVisibility {
+                            revision: result.revision,
+                            camera_section: result.camera_section,
+                            render_distance: result.render_distance,
+                            visibility: result.visibility,
+                        });
                     }
-                    cave_cache_visible.as_ref()
+                }
+                let cave_result_current = cave_result.as_ref().map_or(false, |cached| {
+                    cached.matches(cave_revision, camera_section, cave_render_distance)
+                });
+                if culling_mode.uses_cave() && !cave_result_current && !cave_job_in_flight {
+                    let flood_margin = cave_render_distance + 2;
+                    let flood_bounds = (
+                        camera_section.0 - flood_margin,
+                        camera_section.0 + flood_margin,
+                        camera_section.1 - flood_margin,
+                        camera_section.1 + flood_margin,
+                    );
+                    let mut snapshot = culling::CaveSnapshot::new(
+                        camera_section,
+                        camera_in_opaque,
+                        flood_bounds,
+                    );
+                    for (&(cx, cz), data) in chunk_buffers.iter() {
+                        if data.sections.len() == SECTION_COUNT {
+                            snapshot.set_chunk(cx, cz, &data.sections);
+                        }
+                    }
+                    let revision = cave_revision;
+                    let render_distance = cave_render_distance;
+                    let tx = cave_tx.clone();
+                    cave_job_in_flight = true;
+                    render_pool.spawn(move || {
+                        let visibility = snapshot.build();
+                        let _ = tx.send(CaveBuildResult {
+                            revision,
+                            camera_section,
+                            render_distance,
+                            visibility,
+                        });
+                    });
+                }
+                let cave_visible: Option<&culling::SectionVisibility> = if culling_mode.uses_cave() {
+                    cave_result.as_ref().and_then(|cached| {
+                        if cached.matches(cave_revision, camera_section, cave_render_distance) {
+                            cached.visibility.as_ref()
+                        } else {
+                            None
+                        }
+                    })
                 } else {
                     None
                 };
 
                 let fog_end_sq = fog_end * fog_end;
-                let passes = render_pool.install(|| {
-                    chunk_buffers
-                        .par_iter()
-                        .map(|(&(cx, cz), render_data)| {
-                            let mut out = PassDraws::default();
-                            if render_data.is_removing {
-                                return out;
+                cull_keys.clear();
+                cull_keys.extend(chunk_buffers.keys().copied());
+                let cull_one = |&(cx, cz): &(i32, i32)| -> Option<VisibleChunk> {
+                    let render_data = chunk_buffers.get(&(cx, cz))?;
+                    if render_data.is_removing {
+                        return None;
+                    }
+                    if let Some(ray_vis) = ray_visible {
+                        if !ray_vis.contains(&(cx, cz)) {
+                            return None;
+                        }
+                    }
+
+                    let chunk_min = glam::Vec3::new(
+                        cx as f32 * CHUNK_SIZE as f32,
+                        0.0,
+                        cz as f32 * CHUNK_SIZE as f32,
+                    );
+                    let chunk_max = glam::Vec3::new(
+                        chunk_min.x + CHUNK_SIZE as f32,
+                        (render_data.max_height + 1.0).max(1.0),
+                        chunk_min.z + CHUNK_SIZE as f32,
+                    );
+                    if culling_mode.uses_frustum()
+                        && !frustum.intersects_aabb(chunk_min, chunk_max)
+                    {
+                        return None;
+                    }
+                    let chunk_distance_sq =
+                        culling::nearest_aabb_distance_sq(eye, chunk_min, chunk_max);
+                    if use_fog && chunk_distance_sq > fog_end_sq {
+                        return None;
+                    }
+
+                    let lod_slot = match render_data.lod_stride {
+                        1 => 0usize,
+                        2 => 1usize,
+                        _ => 2usize,
+                    };
+                    let section_cull = use_section_culling
+                        && render_data.lod_stride == 1
+                        && render_data.sections.len() == SECTION_COUNT;
+                    let mut section_masks = [0u32; 3];
+                    let mut face_masks = [0b0011_1111u8; SECTION_COUNT];
+                    let mut visible_indices = 0usize;
+
+                    if section_cull {
+                        for sy in 0..SECTION_COUNT {
+                            let section = &render_data.sections[sy];
+                            if !section.has_geometry {
+                                continue;
                             }
-                            if let Some(ray_vis) = ray_visible.as_ref() {
-                                if !ray_vis.contains(&(cx, cz)) {
-                                    return out;
+                            if let Some(cave) = cave_visible {
+                                if !cave.contains((cx, cz, sy as u8)) {
+                                    continue;
                                 }
                             }
-
-                            // Cheap whole-chunk frustum/fog rejection first.
-                            let chunk_min = glam::Vec3::new(
-                                cx as f32 * CHUNK_SIZE as f32,
-                                0.0,
-                                cz as f32 * CHUNK_SIZE as f32,
+                            let section_min = glam::Vec3::new(
+                                chunk_min.x,
+                                (sy * SECTION_SIZE) as f32,
+                                chunk_min.z,
                             );
-                            let chunk_max = glam::Vec3::new(
+                            let section_max = glam::Vec3::new(
                                 chunk_min.x + CHUNK_SIZE as f32,
-                                (render_data.max_height + 1.0).max(1.0),
+                                section_min.y + SECTION_SIZE as f32,
                                 chunk_min.z + CHUNK_SIZE as f32,
                             );
-                            if !frustum.intersects_aabb(chunk_min, chunk_max) {
-                                return out;
+                            if use_section_frustum
+                                && !frustum.intersects_aabb(section_min, section_max)
+                            {
+                                continue;
                             }
-                            if culling::nearest_aabb_distance_sq(eye, chunk_min, chunk_max) > fog_end_sq {
-                                return out;
+                            if use_fog
+                                && culling::nearest_aabb_distance_sq(eye, section_min, section_max)
+                                    > fog_end_sq
+                            {
+                                continue;
                             }
-
-                            let lod_slot = match render_data.lod_stride {
-                                1 => 0usize,
-                                2 => 1usize,
-                                _ => 2usize,
+                            let face_mask = if use_face_buckets {
+                                culling::face_bucket_mask(eye, section_min, section_max)
+                            } else {
+                                0b0011_1111
                             };
-
-                            for (sy, sec) in render_data.sections.iter().enumerate() {
-                                if !sec.has_geometry {
-                                    continue;
-                                }
-                                if let Some(cave_vis) = cave_visible.as_ref() {
-                                    if !cave_vis.contains((cx, cz, sy as u8)) {
-                                        continue;
-                                    }
-                                }
-                                let min = glam::Vec3::new(
-                                    chunk_min.x,
-                                    (sy * SECTION_SIZE) as f32,
-                                    chunk_min.z,
-                                );
-                                let max = glam::Vec3::new(
-                                    chunk_min.x + CHUNK_SIZE as f32,
-                                    min.y + SECTION_SIZE as f32,
-                                    chunk_min.z + CHUNK_SIZE as f32,
-                                );
-                                if !frustum.intersects_aabb(min, max) {
-                                    continue;
-                                }
-                                let distance_sq = culling::nearest_aabb_distance_sq(eye, min, max);
-                                if distance_sq > fog_end_sq {
-                                    continue;
-                                }
-                                let mask = culling::face_bucket_mask(eye, min, max);
-
-                                let mut vis_indices = 0usize;
-                                for pass in 0..3usize {
-                                    let mut any = false;
-                                    for dir in 0..6usize {
-                                        if mask & (1 << dir) != 0 && sec.ranges[pass][dir].count > 0 {
-                                            any = true;
-                                            vis_indices += sec.ranges[pass][dir].count as usize;
+                            let mut section_indices = 0usize;
+                            let mut any_pass = false;
+                            for pass in 0..3 {
+                                let count = if use_face_buckets {
+                                    let mut count = 0usize;
+                                    for dir in 0..6 {
+                                        if face_mask & (1 << dir) != 0 {
+                                            count += section.ranges[pass][dir].count as usize;
                                         }
                                     }
-                                    if !any {
-                                        continue;
-                                    }
-                                    let draw = SectionDraw {
-                                        vbuf: render_data.vbuf.clone(),
-                                        ibuf: render_data.ibuf.clone(),
-                                        origin: [min.x, min.y, min.z],
-                                        distance_sq,
-                                        visibility: render_data.visibility,
-                                        mask,
-                                        ranges: sec.ranges,
-                                    };
-                                    match pass {
-                                        0 => out.opaque.push(draw),
-                                        1 => out.cutout.push(draw),
-                                        _ => out.blended.push(draw),
-                                    }
-                                }
-                                if vis_indices > 0 {
-                                    out.sections += 1;
-                                    out.vertices += vis_indices * 2 / 3;
-                                    out.lod[lod_slot] += 1;
-                                    out.chunks.insert((cx, cz));
+                                    count
+                                } else {
+                                    section.full_ranges[pass].count as usize
+                                };
+                                if count != 0 {
+                                    section_masks[pass] |= 1u32 << sy;
+                                    section_indices += count;
+                                    any_pass = true;
                                 }
                             }
-                            out
-                        })
-                        .reduce(PassDraws::default, |mut a, b| {
-                            a.opaque.extend(b.opaque);
-                            a.cutout.extend(b.cutout);
-                            a.blended.extend(b.blended);
-                            a.chunks.extend(b.chunks);
-                            a.sections += b.sections;
-                            a.vertices += b.vertices;
-                            a.lod[0] += b.lod[0];
-                            a.lod[1] += b.lod[1];
-                            a.lod[2] += b.lod[2];
-                            a
-                        })
-                });
+                            if any_pass {
+                                face_masks[sy] = face_mask;
+                                visible_indices += section_indices;
+                            }
+                        }
+                        if visible_indices == 0 {
+                            return None;
+                        }
+                    } else {
+                        for range in render_data.ranges.iter() {
+                            visible_indices += range.count as usize;
+                        }
+                        if visible_indices == 0 {
+                            return None;
+                        }
+                    }
 
-                last_visible_chunks = passes.chunks.len();
-                last_visible_sections = passes.sections;
+                    Some(VisibleChunk {
+                        key: (cx, cz),
+                        vbuf: render_data.vbuf.clone(),
+                        ibuf: render_data.ibuf.clone(),
+                        origin: [chunk_min.x, 0.0, chunk_min.z],
+                        distance_sq: chunk_distance_sq,
+                        visibility: render_data.visibility,
+                        ranges: render_data.ranges,
+                        section_cull,
+                        face_buckets: use_face_buckets && section_cull,
+                        section_masks,
+                        face_masks,
+                        vertices: visible_indices * 2 / 3,
+                        lod_slot,
+                    })
+                };
+
+                let outcomes: Vec<Option<VisibleChunk>> = if render_threads > 1
+                    && cull_keys.len() >= 48
+                {
+                    render_pool.install(|| {
+                        cull_keys
+                            .par_iter()
+                            .map(|key| cull_one(key))
+                            .collect()
+                    })
+                } else {
+                    cull_keys.iter().map(|key| cull_one(key)).collect()
+                };
+
+                let mut passes = PassDraws::default();
+                visible_chunks.clear();
+                for item in outcomes.into_iter().flatten() {
+                    let index = visible_chunks.len();
+                    if item.section_cull {
+                        for pass in 0..3 {
+                            if item.section_masks[pass] != 0 {
+                                match pass {
+                                    0 => passes.opaque.push(index),
+                                    1 => passes.cutout.push(index),
+                                    _ => passes.blended.push(index),
+                                }
+                            }
+                        }
+                    } else {
+                        if item.ranges[0].count != 0 {
+                            passes.opaque.push(index);
+                        }
+                        if item.ranges[1].count != 0 {
+                            passes.cutout.push(index);
+                        }
+                        if item.ranges[2].count != 0 {
+                            passes.blended.push(index);
+                        }
+                    }
+                    passes.vertices += item.vertices;
+                    passes.lod[item.lod_slot] += 1;
+                    visible_chunks.push(item);
+                }
+
+                last_visible_chunks = visible_chunks.len();
                 last_visible_vertices = passes.vertices;
                 last_lod_visible_counts = (passes.lod[0], passes.lod[1], passes.lod[2]);
 
@@ -1751,111 +1989,33 @@ fn main() {
                 let mut opaque_items = passes.opaque;
                 let mut cutout_items = passes.cutout;
                 let mut blended_items = passes.blended;
-                opaque_items.sort_unstable_by(|a, b| a.distance_sq.total_cmp(&b.distance_sq));
-                cutout_items.sort_unstable_by(|a, b| a.distance_sq.total_cmp(&b.distance_sq));
-                blended_items.sort_unstable_by(|a, b| b.distance_sq.total_cmp(&a.distance_sq));
-
-                let inheritance_info = CommandBufferInheritanceInfo {
-                    render_pass: Some(render_subpass.clone().into()),
-                    ..Default::default()
-                };
-                let target_batch_count = render_threads.max(1);
-                let family = queue.queue_family_index();
-                let opaque_secondaries = record_section_pass(
-                    &render_pool, &opaque_items, &opaque_pipeline, &atlas_descriptor_set,
-                    &command_buffer_allocator, family, inheritance_info.clone(), &viewport,
-                    mvp_array, sun_dir, eye, fog_start, fog_end, target_batch_count,
-                );
-                let cutout_secondaries = record_section_pass(
-                    &render_pool, &cutout_items, &cutout_pipeline, &atlas_descriptor_set,
-                    &command_buffer_allocator, family, inheritance_info.clone(), &viewport,
-                    mvp_array, sun_dir, eye, fog_start, fog_end, target_batch_count,
-                );
-                let blended_secondaries = record_section_pass(
-                    &render_pool, &blended_items, &blended_pipeline, &atlas_descriptor_set,
-                    &command_buffer_allocator, family, inheritance_info.clone(), &viewport,
-                    mvp_array, sun_dir, eye, fog_start, fog_end, target_batch_count,
-                );
-                last_render_cpu_ms = render_cpu_start.elapsed().as_secs_f32() * 1000.0;
-
-                // Sky is tiny, but it can still use the same secondary-buffer path so the
-                // primary command buffer stays almost entirely orchestration.
-                let sky_pipeline_for_worker = sky_pipeline.clone();
-                let sky_vbuf_for_worker = sky_vbuf.clone();
-                let sky_ibuf_for_worker = sky_ibuf.clone();
-                let sky_inheritance = inheritance_info.clone();
-                let sky_secondary = render_pool.install(|| {
-                    let mut secondary = AutoCommandBufferBuilder::secondary(
-                        &*command_buffer_allocator,
-                        queue.queue_family_index(),
-                        CommandBufferUsage::OneTimeSubmit,
-                        sky_inheritance,
-                    )
-                    .unwrap();
-
-                    secondary
-                        .set_viewport(0, [viewport.clone()].into_iter().collect())
-                        .unwrap()
-                        .bind_pipeline_graphics(sky_pipeline_for_worker.clone())
-                        .unwrap()
-                        .push_constants(sky_pipeline_for_worker.layout().clone(), 0, sky::vs::PushConstants {
-                            sun_data: [sun_view.x, sun_view.y, sun_view.z, 0.0],
-                            camera_data: [aspect_ratio, tan_half_fov, sun_dir[1], 0.0],
-                            cam_right: [cam_right.x, cam_right.y, cam_right.z, 0.0],
-                            cam_up: [cam_up.x, cam_up.y, cam_up.z, 0.0],
-                            cam_forward: [cam_forward.x, cam_forward.y, cam_forward.z, 0.0],
-                        })
-                        .unwrap()
-                        .bind_vertex_buffers(0, sky_vbuf_for_worker.clone())
-                        .unwrap()
-                        .bind_index_buffer(sky_ibuf_for_worker.clone())
-                        .unwrap()
-                        .draw_indexed(sky_ibuf_for_worker.len() as u32, 1, 0, 0, 0)
-                        .unwrap();
-
-                    secondary.build().unwrap()
+                opaque_items.sort_unstable_by(|&a, &b| {
+                    visible_chunks[a]
+                        .distance_sq
+                        .total_cmp(&visible_chunks[b].distance_sq)
+                });
+                cutout_items.sort_unstable_by(|&a, &b| {
+                    visible_chunks[a]
+                        .distance_sq
+                        .total_cmp(&visible_chunks[b].distance_sq)
+                });
+                blended_items.sort_unstable_by(|&a, &b| {
+                    visible_chunks[b]
+                        .distance_sq
+                        .total_cmp(&visible_chunks[a].distance_sq)
                 });
 
-                let mut builder = AutoCommandBufferBuilder::primary(
-                    &*command_buffer_allocator,
-                    queue.queue_family_index(),
-                    CommandBufferUsage::OneTimeSubmit,
-                )
-                .unwrap();
-
-                builder
-                    .begin_render_pass(
-                        RenderPassBeginInfo {
-                            clear_values: vec![Some([0.1, 0.12, 0.18, 1.0].into()), Some(1.0.into())],
-                            ..RenderPassBeginInfo::framebuffer(framebuffers[image_index as usize].clone())
-                        },
-                        SubpassBeginInfo {
-                            contents: SubpassContents::SecondaryCommandBuffers,
-                            ..Default::default()
-                        },
-                    )
-                    .unwrap()
-                    .set_viewport(0, [viewport.clone()].into_iter().collect())
-                    .unwrap();
-
-                // Opaque world first: the sky uses a depth-tested far-plane quad, so its
-                // fragment shader only runs for pixels left uncovered by terrain.
-                // Cutout foliage follows, then the sky fills the remaining depth,
-                // and any blended fluid geometry composites on top of it.
-                for secondary in opaque_secondaries {
-                    builder.execute_commands(secondary).unwrap();
-                }
-                for secondary in cutout_secondaries {
-                    builder.execute_commands(secondary).unwrap();
-                }
-                builder.execute_commands(sky_secondary).unwrap();
-                for secondary in blended_secondaries {
-                    builder.execute_commands(secondary).unwrap();
-                }
-
-                // UI is still recorded as one tiny secondary buffer. Its work is negligible
-                // compared to world command recording, so it remains a single batch.
-                let (mut ui_verts, mut ui_indices) = build_menu_mesh(&menu, &settings, &keybinds, &sky, game_mode, viewport.extent[0], viewport.extent[1]);
+                // Build/upload the UI mesh before recording so both the inline
+                // and parallel-secondary paths share the same bound buffers.
+                let (mut ui_verts, mut ui_indices) = build_menu_mesh(
+                    &menu,
+                    &settings,
+                    &keybinds,
+                    &sky,
+                    game_mode,
+                    viewport.extent[0],
+                    viewport.extent[1],
+                );
                 if !menu.open && !creative_inventory.open && !game_mode.is_spectator() {
                     hotbar::append_hotbar_mesh(
                         &mut ui_verts,
@@ -1876,94 +2036,459 @@ fn main() {
                     ui_verts.extend(inv_verts);
                     ui_indices.extend(inv_indices.into_iter().map(|i| i + base));
                 }
-                if !ui_verts.is_empty() {
-                    let vert_count = ui_verts.len();
-                    let index_count = ui_indices.len();
+                let ui_draw: Option<(Subbuffer<[MyVertex]>, Subbuffer<[u32]>)> =
+                    if !ui_verts.is_empty() {
+                        let vert_count = ui_verts.len();
+                        let index_count = ui_indices.len();
 
-                    if vert_count as u64 > UI_VERTEX_CAPACITY || index_count as u64 > UI_INDEX_CAPACITY {
-                        // Extremely unlikely at these capacities (would mean thousands of
-                        // UI quads in one frame), but truncate rather than panic if it
-                        // ever happens - a dropped UI element beats a crashed game.
-                        eprintln!(
-                            "warning: UI mesh ({vert_count} verts, {index_count} indices) exceeds persistent buffer capacity, truncating"
-                        );
-                    }
-                    let vert_count = vert_count.min(UI_VERTEX_CAPACITY as usize);
-                    let index_count = index_count.min(UI_INDEX_CAPACITY as usize);
+                        if vert_count as u64 > UI_VERTEX_CAPACITY
+                            || index_count as u64 > UI_INDEX_CAPACITY
+                        {
+                            eprintln!(
+                                "warning: UI mesh ({vert_count} verts, {index_count} indices) exceeds persistent buffer capacity, truncating"
+                            );
+                        }
+                        let vert_count = vert_count.min(UI_VERTEX_CAPACITY as usize);
+                        let index_count = index_count.min(UI_INDEX_CAPACITY as usize);
 
-                    // A swapchain image can become available before every GPU read of a
-                    // buffer associated with that image has retired (especially with
-                    // PresentMode::Immediate). Never unwrap a host write here: Vulkano
-                    // correctly reports AccessConflict(DeviceRead) while the GPU is
-                    // still consuming the old contents. In that case, rotate in a fresh
-                    // UI buffer pair. The old pair stays alive through the command
-                    // buffer/future that references it, so this is safe without a
-                    // device-wide wait.
-                    let slot = image_index as usize;
-                    let (mut ui_vertex_buffer, mut ui_index_buffer) = ui_buffers[slot].clone();
+                        // A swapchain image can become available before every GPU read of a
+                        // buffer associated with that image has retired (especially with
+                        // PresentMode::Immediate). Never unwrap a host write here: Vulkano
+                        // correctly reports AccessConflict(DeviceRead) while the GPU is
+                        // still consuming the old contents. In that case, rotate in a fresh
+                        // UI buffer pair. The old pair stays alive through the command
+                        // buffer/future that references it, so this is safe without a
+                        // device-wide wait.
+                        let slot = image_index as usize;
+                        let (mut ui_vertex_buffer, mut ui_index_buffer) =
+                            ui_buffers[slot].clone();
 
-                    let mut reused = false;
-                    if let (Ok(mut vmap), Ok(mut imap)) = (ui_vertex_buffer.write(), ui_index_buffer.write()) {
-                        vmap[..vert_count].copy_from_slice(&ui_verts[..vert_count]);
-                        imap[..index_count].copy_from_slice(&ui_indices[..index_count]);
-                        reused = true;
-                    }
+                        let mut reused = false;
+                        if let (Ok(mut vmap), Ok(mut imap)) =
+                            (ui_vertex_buffer.write(), ui_index_buffer.write())
+                        {
+                            vmap[..vert_count]
+                                .copy_from_slice(&ui_verts[..vert_count]);
+                            imap[..index_count]
+                                .copy_from_slice(&ui_indices[..index_count]);
+                            reused = true;
+                        }
 
-                    if !reused {
-                        let fresh = make_ui_buffers(memory_allocator.clone());
-                        ui_vertex_buffer = fresh.0.clone();
-                        ui_index_buffer = fresh.1.clone();
-                        ui_buffers[slot] = fresh;
+                        if !reused {
+                            let fresh = make_ui_buffers(memory_allocator.clone());
+                            ui_vertex_buffer = fresh.0.clone();
+                            ui_index_buffer = fresh.1.clone();
+                            ui_buffers[slot] = fresh;
 
-                        ui_vertex_buffer.write().expect("fresh UI vertex buffer is writable")[..vert_count]
-                            .copy_from_slice(&ui_verts[..vert_count]);
-                        ui_index_buffer.write().expect("fresh UI index buffer is writable")[..index_count]
-                            .copy_from_slice(&ui_indices[..index_count]);
-                    }
+                            ui_vertex_buffer
+                                .write()
+                                .expect("fresh UI vertex buffer is writable")[..vert_count]
+                                .copy_from_slice(&ui_verts[..vert_count]);
+                            ui_index_buffer
+                                .write()
+                                .expect("fresh UI index buffer is writable")[..index_count]
+                                .copy_from_slice(&ui_indices[..index_count]);
+                        }
 
-                    let ui_vbuf = ui_vertex_buffer.slice(0..vert_count as u64);
-                    let ui_ibuf = ui_index_buffer.slice(0..index_count as u64);
+                        Some((
+                            ui_vertex_buffer.slice(0..vert_count as u64),
+                            ui_index_buffer.slice(0..index_count as u64),
+                        ))
+                    } else {
+                        None
+                    };
 
-                    let mut ui_secondary = AutoCommandBufferBuilder::secondary(
-                        &*command_buffer_allocator,
-                        queue.queue_family_index(),
-                        CommandBufferUsage::OneTimeSubmit,
-                        inheritance_info.clone(),
-                    )
-                    .unwrap();
+                // Parallel command recording needs secondary command buffers for
+                // the whole subpass. Above a threshold, record world-pass batches
+                // across render workers; otherwise record inline in the primary.
+                const PARALLEL_RECORD_THRESHOLD: usize = 32;
+                let parallel_record =
+                    render_threads > 1 && visible_chunks.len() >= PARALLEL_RECORD_THRESHOLD;
+                let mut builder = AutoCommandBufferBuilder::primary(
+                    &*command_buffer_allocator,
+                    queue.queue_family_index(),
+                    CommandBufferUsage::OneTimeSubmit,
+                )
+                .unwrap();
 
-                    ui_secondary
-                        .set_viewport(0, [viewport.clone()].into_iter().collect())
-                        .unwrap()
-                        .bind_pipeline_graphics(ui_pipeline.clone())
-                        .unwrap()
-                        .bind_descriptor_sets(
-                            PipelineBindPoint::Graphics,
-                            ui_pipeline.layout().clone(),
-                            0,
-                            atlas_descriptor_set.clone(),
+                if parallel_record {
+                    let world_inheritance = CommandBufferInheritanceInfo {
+                        render_pass: Some(world_subpass.clone().into()),
+                        ..Default::default()
+                    };
+                    let blended_inheritance = CommandBufferInheritanceInfo {
+                        render_pass: Some(blended_subpass.clone().into()),
+                        ..Default::default()
+                    };
+                    let family = queue.queue_family_index();
+                    let batch_count = render_threads.max(1);
+                    let opaque_secondaries = record_world_pass_parallel(
+                        &render_pool,
+                        &opaque_items,
+                        &visible_chunks,
+                        &chunk_buffers,
+                        0,
+                        &opaque_pipeline,
+                        &atlas_descriptor_set,
+                        &command_buffer_allocator,
+                        family,
+                        world_inheritance.clone(),
+                        &viewport,
+                        mvp_array,
+                        sun_dir,
+                        eye,
+                        fog_start,
+                        fog_end,
+                        batch_count,
+                    );
+                    let cutout_secondaries = record_world_pass_parallel(
+                        &render_pool,
+                        &cutout_items,
+                        &visible_chunks,
+                        &chunk_buffers,
+                        1,
+                        &cutout_pipeline,
+                        &atlas_descriptor_set,
+                        &command_buffer_allocator,
+                        family,
+                        world_inheritance,
+                        &viewport,
+                        mvp_array,
+                        sun_dir,
+                        eye,
+                        fog_start,
+                        fog_end,
+                        batch_count,
+                    );
+                    let blended_secondaries = record_world_pass_parallel(
+                        &render_pool,
+                        &blended_items,
+                        &visible_chunks,
+                        &chunk_buffers,
+                        2,
+                        &blended_pipeline,
+                        &atlas_descriptor_set,
+                        &command_buffer_allocator,
+                        family,
+                        blended_inheritance,
+                        &viewport,
+                        mvp_array,
+                        sun_dir,
+                        eye,
+                        fog_start,
+                        fog_end,
+                        batch_count,
+                    );
+
+                    builder
+                        .begin_render_pass(
+                            RenderPassBeginInfo {
+                                clear_values: vec![
+                                    Some([0.1, 0.12, 0.18, 1.0].into()),
+                                    Some(1.0.into()),
+                                ],
+                                ..RenderPassBeginInfo::framebuffer(
+                                    framebuffers[image_index as usize].clone(),
+                                )
+                            },
+                            SubpassBeginInfo {
+                                contents: SubpassContents::SecondaryCommandBuffers,
+                                ..Default::default()
+                            },
                         )
-                        .unwrap()
-                        .push_constants(ui_pipeline.layout().clone(), 0, vs::PushConstants {
-                            mvp: ui_projection_matrix(viewport.extent[0], viewport.extent[1]).to_cols_array_2d(),
-                            chunk_data: [0.0, 1.0, 0.0, 1.0],
-                            sun_data: [0.0, 1.0, 0.0, 0.0],
-                            cam_pos: [0.0, 0.0, 0.0, 0.0],
-                        })
-                        .unwrap()
-                        .bind_vertex_buffers(0, ui_vbuf.clone())
-                        .unwrap()
-                        .bind_index_buffer(ui_ibuf.clone())
-                        .unwrap()
-                        .draw_indexed(ui_ibuf.len() as u32, 1, 0, 0, 0)
                         .unwrap();
 
-                    builder.execute_commands(Arc::new(ui_secondary.build().unwrap())).unwrap();
+                    // Subpass 0: opaque + cutout world geometry, recorded in
+                    // secondary buffers across render workers.
+                    for secondary in opaque_secondaries {
+                        builder.execute_commands(secondary).unwrap();
+                    }
+                    for secondary in cutout_secondaries {
+                        builder.execute_commands(secondary).unwrap();
+                    }
+
+                    // Subpass 1: sky stays inline in the primary command buffer.
+                    builder
+                        .next_subpass(
+                            SubpassEndInfo::default(),
+                            SubpassBeginInfo {
+                                contents: SubpassContents::Inline,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap()
+                        .set_viewport(0, [viewport.clone()].into_iter().collect())
+                        .unwrap()
+                        .bind_pipeline_graphics(sky_pipeline.clone())
+                        .unwrap()
+                        .push_constants(
+                            sky_pipeline.layout().clone(),
+                            0,
+                            sky::vs::PushConstants {
+                                sun_data: [sun_view.x, sun_view.y, sun_view.z, 0.0],
+                                camera_data: [aspect_ratio, tan_half_fov, sun_dir[1], 0.0],
+                                cam_right: [cam_right.x, cam_right.y, cam_right.z, 0.0],
+                                cam_up: [cam_up.x, cam_up.y, cam_up.z, 0.0],
+                                cam_forward: [
+                                    cam_forward.x,
+                                    cam_forward.y,
+                                    cam_forward.z,
+                                    0.0,
+                                ],
+                            },
+                        )
+                        .unwrap()
+                        .bind_vertex_buffers(0, sky_vbuf.clone())
+                        .unwrap()
+                        .bind_index_buffer(sky_ibuf.clone())
+                        .unwrap()
+                        .draw_indexed(sky_ibuf.len() as u32, 1, 0, 0, 0)
+                        .unwrap();
+
+                    // Subpass 2: blended world geometry via secondary buffers.
+                    builder
+                        .next_subpass(
+                            SubpassEndInfo::default(),
+                            SubpassBeginInfo {
+                                contents: SubpassContents::SecondaryCommandBuffers,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                    for secondary in blended_secondaries {
+                        builder.execute_commands(secondary).unwrap();
+                    }
+
+                    // Subpass 3: UI stays inline in the primary command buffer.
+                    builder
+                        .next_subpass(
+                            SubpassEndInfo::default(),
+                            SubpassBeginInfo {
+                                contents: SubpassContents::Inline,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap()
+                        .set_viewport(0, [viewport.clone()].into_iter().collect())
+                        .unwrap();
+                    if let Some((ui_vbuf, ui_ibuf)) = ui_draw.as_ref() {
+                        builder
+                            .bind_pipeline_graphics(ui_pipeline.clone())
+                            .unwrap()
+                            .bind_descriptor_sets(
+                                PipelineBindPoint::Graphics,
+                                ui_pipeline.layout().clone(),
+                                0,
+                                atlas_descriptor_set.clone(),
+                            )
+                            .unwrap()
+                            .push_constants(
+                                ui_pipeline.layout().clone(),
+                                0,
+                                vs::PushConstants {
+                                    mvp: ui_projection_matrix(
+                                        viewport.extent[0],
+                                        viewport.extent[1],
+                                    )
+                                    .to_cols_array_2d(),
+                                    chunk_data: [0.0, 1.0, 0.0, 1.0],
+                                    sun_data: [0.0, 1.0, 0.0, 0.0],
+                                    cam_pos: [0.0, 0.0, 0.0, 0.0],
+                                },
+                            )
+                            .unwrap()
+                            .bind_vertex_buffers(0, ui_vbuf.clone())
+                            .unwrap()
+                            .bind_index_buffer(ui_ibuf.clone())
+                            .unwrap()
+                            .draw_indexed(ui_ibuf.len() as u32, 1, 0, 0, 0)
+                            .unwrap();
+                    }
+                } else {
+                    builder
+                        .begin_render_pass(
+                            RenderPassBeginInfo {
+                                clear_values: vec![
+                                    Some([0.1, 0.12, 0.18, 1.0].into()),
+                                    Some(1.0.into()),
+                                ],
+                                ..RenderPassBeginInfo::framebuffer(
+                                    framebuffers[image_index as usize].clone(),
+                                )
+                            },
+                            SubpassBeginInfo {
+                                contents: SubpassContents::Inline,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap()
+                        .set_viewport(0, [viewport.clone()].into_iter().collect())
+                        .unwrap();
+
+                    macro_rules! record_world_pass {
+                        ($items:expr, $pipeline:expr, $pass:expr) => {{
+                            if !$items.is_empty() {
+                                builder
+                                    .bind_pipeline_graphics($pipeline.clone())
+                                    .unwrap()
+                                    .bind_descriptor_sets(
+                                        PipelineBindPoint::Graphics,
+                                        $pipeline.layout().clone(),
+                                        0,
+                                        atlas_descriptor_set.clone(),
+                                    )
+                                    .unwrap();
+                                for item_index in $items {
+                                    let item = &visible_chunks[item_index];
+                                    builder
+                                        .push_constants(
+                                            $pipeline.layout().clone(),
+                                            0,
+                                            renderer::world_vs::PushConstants {
+                                                mvp: mvp_array,
+                                                origin: [
+                                                    item.origin[0],
+                                                    item.origin[1],
+                                                    item.origin[2],
+                                                    item.visibility,
+                                                ],
+                                                sun: [
+                                                    sun_dir[0],
+                                                    sun_dir[1],
+                                                    sun_dir[2],
+                                                    fog_start,
+                                                ],
+                                                cam: [eye.x, eye.y, eye.z, fog_end],
+                                            },
+                                        )
+                                        .unwrap()
+                                        .bind_vertex_buffers(0, item.vbuf.clone())
+                                        .unwrap()
+                                        .bind_index_buffer(item.ibuf.clone())
+                                        .unwrap();
+                                    let data = &chunk_buffers[&item.key];
+                                    visit_visible_ranges(item, data, $pass, &mut |range| {
+                                        builder
+                                            .draw_indexed(
+                                                range.count,
+                                                1,
+                                                range.first,
+                                                0,
+                                                0,
+                                            )
+                                            .unwrap();
+                                    });
+                                }
+                            }
+                        }};
+                    }
+
+                    // Opaque world first: the sky uses a depth-tested far-plane quad, so its
+                    // fragment shader only runs for pixels left uncovered by terrain.
+                    // Cutout foliage follows, then the sky fills the remaining depth,
+                    // and any blended fluid geometry composites on top of it.
+                    record_world_pass!(opaque_items, opaque_pipeline, 0);
+                    record_world_pass!(cutout_items, cutout_pipeline, 1);
+
+                    builder
+                        .next_subpass(
+                            SubpassEndInfo::default(),
+                            SubpassBeginInfo {
+                                contents: SubpassContents::Inline,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap()
+                        .set_viewport(0, [viewport.clone()].into_iter().collect())
+                        .unwrap()
+                        .bind_pipeline_graphics(sky_pipeline.clone())
+                        .unwrap()
+                        .push_constants(
+                            sky_pipeline.layout().clone(),
+                            0,
+                            sky::vs::PushConstants {
+                                sun_data: [sun_view.x, sun_view.y, sun_view.z, 0.0],
+                                camera_data: [aspect_ratio, tan_half_fov, sun_dir[1], 0.0],
+                                cam_right: [cam_right.x, cam_right.y, cam_right.z, 0.0],
+                                cam_up: [cam_up.x, cam_up.y, cam_up.z, 0.0],
+                                cam_forward: [
+                                    cam_forward.x,
+                                    cam_forward.y,
+                                    cam_forward.z,
+                                    0.0,
+                                ],
+                            },
+                        )
+                        .unwrap()
+                        .bind_vertex_buffers(0, sky_vbuf.clone())
+                        .unwrap()
+                        .bind_index_buffer(sky_ibuf.clone())
+                        .unwrap()
+                        .draw_indexed(sky_ibuf.len() as u32, 1, 0, 0, 0)
+                        .unwrap();
+
+                    builder
+                        .next_subpass(
+                            SubpassEndInfo::default(),
+                            SubpassBeginInfo {
+                                contents: SubpassContents::Inline,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap()
+                        .set_viewport(0, [viewport.clone()].into_iter().collect())
+                        .unwrap();
+                    record_world_pass!(blended_items, blended_pipeline, 2);
+
+                    builder
+                        .next_subpass(
+                            SubpassEndInfo::default(),
+                            SubpassBeginInfo {
+                                contents: SubpassContents::Inline,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap()
+                        .set_viewport(0, [viewport.clone()].into_iter().collect())
+                        .unwrap();
+                    if let Some((ui_vbuf, ui_ibuf)) = ui_draw.as_ref() {
+                        builder
+                            .bind_pipeline_graphics(ui_pipeline.clone())
+                            .unwrap()
+                            .bind_descriptor_sets(
+                                PipelineBindPoint::Graphics,
+                                ui_pipeline.layout().clone(),
+                                0,
+                                atlas_descriptor_set.clone(),
+                            )
+                            .unwrap()
+                            .push_constants(
+                                ui_pipeline.layout().clone(),
+                                0,
+                                vs::PushConstants {
+                                    mvp: ui_projection_matrix(
+                                        viewport.extent[0],
+                                        viewport.extent[1],
+                                    )
+                                    .to_cols_array_2d(),
+                                    chunk_data: [0.0, 1.0, 0.0, 1.0],
+                                    sun_data: [0.0, 1.0, 0.0, 0.0],
+                                    cam_pos: [0.0, 0.0, 0.0, 0.0],
+                                },
+                            )
+                            .unwrap()
+                            .bind_vertex_buffers(0, ui_vbuf.clone())
+                            .unwrap()
+                            .bind_index_buffer(ui_ibuf.clone())
+                            .unwrap()
+                            .draw_indexed(ui_ibuf.len() as u32, 1, 0, 0, 0)
+                            .unwrap();
+                    }
                 }
 
                 builder.end_render_pass(Default::default()).unwrap();
                 let command_buffer = builder.build().unwrap();
-
+                last_render_cpu_ms = render_cpu_start.elapsed().as_secs_f32() * 1000.0;
                 let done = acquire_future
                     .then_execute(queue.clone(), command_buffer).unwrap()
                     .then_swapchain_present(queue.clone(), SwapchainPresentInfo::swapchain_image_index(swapchain.clone(), image_index))
