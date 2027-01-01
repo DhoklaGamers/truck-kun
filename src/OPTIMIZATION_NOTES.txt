@@ -1,0 +1,16 @@
+V6.5.6.12 LOD fixes
+
+- Initial world loading now chooses the correct LOD instead of forcing every initially
+  loaded chunk through the full-resolution voxel mesher.
+- Loaded chunks now remember their LOD stride (1/2/4).
+- LOD is reconciled as the player moves, so already-loaded chunks upgrade when approached
+  and downgrade when they move toward the edge of the render radius. The old build only
+  selected LOD at first load, so LOD state became stale.
+- LOD worker results carry their requested stride. Stale results that finish after the player
+  crosses an LOD boundary are discarded rather than replacing a chunk with the wrong detail.
+- LOD changes reuse a clone of the existing loaded Chunk instead of regenerating terrain,
+  preserving player-placed/removed blocks.
+- Added visible LOD counts to the window title: full / stride-2 / stride-4.
+- Distance thresholds use squared distance to avoid a sqrt for every chunk on each frame.
+- Far LOD generation remains terrain-height based; caves and foliage are intentionally omitted
+  from far LOD rather than being converted into giant voxel cubes.
